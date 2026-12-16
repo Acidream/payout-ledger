@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PayoutLedger/PayoutLedger.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/PayoutLedger.Demo/PayoutLedger.Demo.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PayoutLedger.Tests/PayoutLedger.Tests.csproj" />
+  </Folder>
+</Solution>
