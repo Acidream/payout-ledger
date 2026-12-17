@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stripe payment flow</title>
+<meta name="claude:search" content="Sequence diagram of one customer card payment in a payout ledger connected to Stripe Connect, in four phases: take the payment, settle, pay out, confirm. Swimlanes for the customer, the ledger app, the platform's and the merchant's Stripe accounts and the bank, with API calls, webhooks and money drawn apart, the job or handler behind each step, and two columns comparing how the ledger books the money with where it really is. Each step is explained below with the code that does it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#e4e7ee);--mute:light-dark(#5b6170,#9aa1b0);--line:light-dark(#d5d8de,#2c313b);--car:light-dark(#c1121f,#ff6b74);--pru:light-dark(#0b4f8a,#6aaee8);--head:light-dark(#0b4f8a,#163a5c);--card:light-dark(#fff,#151920);--lane:light-dark(#eef1f5,#1a2029);--band:light-dark(#f6f8fb,#131820);--lfill:light-dark(#e4eef8,#14283d);--mfill:light-dark(#fbe7e8,#3b171c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Literata,Georgia,serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:600;font-size:clamp(32px,4.4vw,48px);line-height:1.05;margin:0 0 12px}
+h2{font-weight:600;font-size:24px;line-height:1.15;margin:0 0 16px}
+p.lede{max-width:68ch;margin:0;color:var(--mute)}
+.scroll{overflow-x:auto}
+figure{margin:16px 0 0}
+svg#seq{display:block;width:100%;min-width:1000px;height:auto;font-family:Literata,Georgia,serif}
+figcaption{max-width:76ch;margin-top:12px;color:var(--mute);font-size:15px}
+.key{display:flex;flex-wrap:wrap;gap:8px 28px;list-style:none;padding:0;margin:24px 0 0;font-size:14px;color:var(--mute)}
+.key li{display:flex;align-items:center;gap:8px}
+.key svg{width:44px;height:18px;flex:none}
+.note{border-top:1px solid var(--line)}
+code{font-size:.9em;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:8px 12px 8px 0;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--mute);font-size:14px}
+.split{display:flex;height:56px;border-radius:6px;overflow:hidden;margin:8px 0 12px}
+.split div{display:flex;align-items:center;padding-inline:12px;color:#fff;font-weight:600;white-space:nowrap;overflow:hidden}
+.keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px 32px;margin:0;padding:0;list-style:none}
+.keys b{display:block;font-size:28px;line-height:1.1}
+.keys span{color:var(--mute);font-size:15px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px 48px}
+.cols h3{font-size:18px;margin:0 0 4px;font-weight:600}
+.cols p{margin:0;max-width:60ch}
+.small{color:var(--mute);font-size:14px;margin-top:8px}
+.phase{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.6fr);gap:8px 48px;border-top:2px solid var(--ink);padding-top:16px;margin-top:32px}
+.phase h3{font-size:22px;line-height:1.15;margin:0 0 6px;font-weight:600}
+.phase .ph p{margin:0;color:var(--mute);max-width:40ch}
+@media(max-width:820px){.phase{grid-template-columns:minmax(0,1fr)}}
+ol.steps{list-style:none;margin:0;padding:0}
+.steps li{display:grid;grid-template-columns:40px minmax(0,1fr);gap:12px;padding:14px 0;border-top:1px solid var(--line);scroll-margin-top:16px}
+.steps li:first-child{border-top:0;padding-top:0}
+.steps li:target{background:var(--lfill)}
+.steps .n{font-size:26px;line-height:1.1;font-weight:600;color:var(--pru)}
+.steps .m .n{color:var(--car)}
+.steps h4{margin:0 0 4px;font-size:18px;font-weight:600;line-height:1.3}
+.steps h4 span{font-weight:400;font-size:14px;color:var(--mute)}
+.steps p{margin:0;max-width:72ch}
+.steps p.c{margin-top:6px;font-size:14px;color:var(--mute)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>How a customer payment flows through Stripe</h1>
+<p class="lede">The customer pays the platform, not the merchant. The money waits on the platform’s Stripe account, and the ledger alone decides when the merchant gets it: a webhook books the payment, two jobs settle it and pay it out, and the outbox tells Stripe to move it.</p>
+<ul class="key" aria-label="Key">
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="32" y1="9" y2="9" stroke="var(--pru)" stroke-width="1.6"/><path d="M42 9l-12 -6v12z" fill="var(--pru)"/></svg>API call, ledger → Stripe</li>
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="38" y1="9" y2="9" stroke="var(--pru)" stroke-width="1.6" stroke-dasharray="6 4"/><path d="M30 3L42 9L30 15" fill="none" stroke="var(--pru)" stroke-width="1.6"/></svg>Event, Stripe → ledger (webhook)</li>
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="32" y1="9" y2="9" stroke="var(--car)" stroke-width="3.5"/><path d="M42 9l-12 -6v12z" fill="var(--car)"/></svg>Money moves</li>
+<li><svg viewBox="0 0 44 18"><rect x="2" y="2" width="40" height="14" rx="4" fill="var(--card)" stroke="var(--pru)" stroke-width="1.6"/></svg>Journal entry</li>
+<li><svg viewBox="0 0 44 18"><rect x="2" y="2" width="40" height="14" rx="4" fill="var(--lane)" stroke="var(--line)"/></svg>Change inside Stripe</li>
+<li><svg viewBox="0 0 44 18"><path d="M18 2h-6v14h6" fill="none" stroke="var(--mute)" stroke-width="1.4"/></svg>One run of a handler or job</li>
+</ul>
+<figure>
+<div class="scroll"><svg id="seq" role="img" aria-label="Sequence of one 100 euro card payment in four phases. Take the payment: the customer pays the platform's Stripe account; Stripe sends payment_intent.succeeded; the webhook handler reads the charge and books a Capture. Settle: on Stripe's available_on date the money becomes available, and the settle job books Settle. Pay out: the payout job books a Payout and an outbox row; the outbox runner creates a Transfer of 96.80 to the merchant's Stripe account and a Payout to their bank. Confirm: Stripe sends payout.paid and the ledger books the payout as paid. Two columns compare how the ledger books the merchant's 96.80 with where the money really is."></svg></div>
+<figcaption>Time runs down, in four phases; a step’s number links to how it is done. The two columns on the right follow the merchant’s €96.80: what the ledger says, and where the money really is. Where they differ, one side is waiting for the other; hourly reconciliation compares the totals and reports any difference it cannot explain. Stripe’s fee here is an example: the ledger books whatever the charge’s balance transaction says.</figcaption>
+</figure>
+</div></header>
+
+<section class="band note" id="steps"><div class="wrap">
+<h2>Each step, and how it is done</h2>
+
+<div class="phase"><div class="ph"><h3>Take the payment</h3><p>Starts when the customer pays. Ends with the payment in the ledger, owed to the merchant but not yet payable.</p></div>
+<ol class="steps">
+<li id="s1" class="m"><div class="n">1</div><div><h4>The customer pays €100.00 by card <span>· customer → platform’s Stripe account</span></h4><p>The PaymentIntent is created on the platform’s own Stripe account, not the merchant’s, and names the merchant’s connected account in <code>metadata[merchant]</code>. With separate charges and transfers the charge has no destination, so all of the money lands on the platform’s balance. The sample has no checkout page: the <code>pay</code> command creates the PaymentIntent, sets its <code>transfer_group</code> to its own id and confirms it with a test card.</p><p class="c"><code>StripeGateway.CreateTestPaymentAsync</code></p></div></li>
+<li id="s2"><div class="n">2</div><div><h4>The charge succeeds and Stripe takes its fee <span>· inside the platform’s account</span></h4><p>Stripe records a balance transaction for the charge: amount €100.00, fee €1.75, net €98.25, status <code>pending</code>, and an <code>available_on</code> date that follows the platform account’s payout delay. The ledger knows nothing yet. In test runs the card <code>pm_card_bypassPending</code> makes the money available at once.</p><p class="c">Done by Stripe</p></div></li>
+<li id="s3"><div class="n">3</div><div><h4>Stripe sends payment_intent.succeeded <span>· platform’s account → ledger app</span></h4><p>Stripe posts the event to <code>/stripe/webhooks</code>. The webhook handler checks the <code>Stripe-Signature</code> header against <code>Stripe:WebhookSecret</code> and answers 400 if it does not match. A handled, ignored or refused event gets 200; a refused one is kept in <code>StripeEventIssues</code>. An event about something the ledger does not know yet gets 500, and Stripe sends it again later: for up to 3 days in live mode, a few times over some hours in test mode.</p><p class="c"><code>StripeWebhook.ReceiveAsync → StripeEventProcessor → StripeEventHandler</code></p></div></li>
+<li id="s4"><div class="n">4</div><div><h4>The ledger reads the charge <span>· ledger app → platform’s account</span></h4><p>The handler checks the currency and the merchant in the metadata, then fetches the PaymentIntent with <code>latest_charge.balance_transaction</code> expanded: amount, Stripe’s fee and <code>available_on</code>. This read happens before the ledger’s transaction opens, so a retried transaction does not call Stripe again. If the balance transaction is not there yet, the webhook answers 500 and Stripe retries.</p><p class="c"><code>StripeGateway.GetPaymentChargeAsync</code></p></div></li>
+<li id="s5"><div class="n">5</div><div><h4>Capture <span>· ledger app</span></h4><p>One SQL transaction finds the merchant by their <code>acct_…</code> id (an unknown merchant is refused) and saves the Payment. It stores ExternalId <code>pi_…</code>, gross €100.00, the platform’s fee from <code>FeeSchedule</code> (2.9% + €0.30 = €3.20), the processor fee €1.75 and <code>SettlesOn</code> = <code>available_on</code>, and books the Capture entry. If the same event arrives again, the payment is found and nothing more is booked; the journal’s unique index backs this up.</p><p class="c"><code>PaymentsService.RecordCaptureAsync → Payment.Capture</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Settle</h3><p>Starts on the date Stripe gave for the money to become available. Ends with the merchant’s money payable. No call to Stripe.</p></div>
+<ol class="steps">
+<li id="s6"><div class="n">6</div><div><h4>The money becomes available <span>· inside the platform’s account</span></h4><p>On <code>available_on</code>, Stripe changes the balance transaction from <code>pending</code> to <code>available</code>. Stripe sends no event for one charge (only <code>balance.available</code>, for the balance as a whole), so the ledger does not wait for one: it goes by the date it stored in step 5.</p><p class="c">Done by Stripe</p></div></li>
+<li id="s7"><div class="n">7</div><div><h4>Settle <span>· ledger app, settle job every 15 minutes</span></h4><p>The settle job lists the payments not yet settled whose <code>SettlesOn</code> has passed, using an index on (Settled, SettlesOn). It settles each in its own transaction, moving the net from the merchant’s pending balance to their available balance.</p><p class="c"><code>SettleJob → PaymentsService.SettleDuePaymentsAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Pay out</h3><p>Starts with the daily payout run. The ledger books the payout first; the outbox then moves the money in two hops, a Transfer and a Payout.</p></div>
+<ol class="steps">
+<li id="s8"><div class="n">8</div><div><h4>Payout <span>· ledger app, payout job hourly, once a day per merchant</span></h4><p>The payout job pays out every merchant whose <code>PayoutsEnabled</code> is set. The payout’s id is <code>po_{merchant id}_{yyyyMMdd}</code>, so a second run the same day finds the payout already made. The job locks the merchant’s available balance and pays out all of it if it is at least €1.00. It books the Payout entry and, in the same transaction, writes a Send row to the <code>Outbox</code> table. No money moves yet: if the transaction fails, neither row exists and Stripe was never called.</p><p class="c"><code>PayoutJob → PaymentsService.PayOutAllMerchantsAsync → CreatePayoutAsync</code></p></div></li>
+<li id="s9"><div class="n">9</div><div><h4>The outbox creates a Transfer <span>· ledger app → platform’s account, outbox runner every 5 s</span></h4><p>The outbox runner takes the Send row and first creates a Transfer: 9680 cents, <code>destination</code> = <code>acct_…</code>, <code>transfer_group</code> and <code>metadata[ledger_payout]</code> = <code>po_…</code>, and idempotency key <code>po_…:transfer</code>. It first looks for a transfer already made with that <code>transfer_group</code>: the key alone covers a retry for 24 hours, after which Stripe would take it as a new transfer. A temporary error is retried after 5·2ⁿ seconds, up to 8 times, and then left to reconciliation. A refusal, such as too little available balance, fails the payout and gives the money back to the merchant’s available balance.</p><p class="c"><code>OutboxJob → PayoutInstructionRunner → StripeGateway.SendTransferAsync</code></p></div></li>
+<li id="s10" class="m"><div class="n">10</div><div><h4>€96.80 moves to the merchant’s Stripe account <span>· platform’s account → merchant’s account</span></h4><p>Stripe moves the amount from the platform’s available balance to the connected account’s balance, from where the account can pay it out. Until then the money never left the platform, which is what lets the ledger hold back a merchant’s money, for a dispute say.</p><p class="c">Done by Stripe</p></div></li>
+<li id="s11"><div class="n">11</div><div><h4>The outbox creates a Payout <span>· ledger app → merchant’s account</span></h4><p>Right after the transfer, the same run creates a Payout with the header <code>Stripe-Account: acct_…</code>, so the merchant’s own account pays out to its own bank account. It carries <code>metadata[ledger_payout]</code> = <code>po_…</code> and idempotency key <code>po_…:payout</code>, and is made only if no payout with that metadata was made since the ledger’s payout. The account was set to a manual payout schedule at onboarding, so Stripe never pays it out on its own. If Stripe refuses, the transfer is reversed first and then the payout is failed. Otherwise the outbox row is done.</p><p class="c"><code>StripeGateway.CreateConnectedPayoutAsync</code></p></div></li>
+<li id="s12" class="m"><div class="n">12</div><div><h4>€96.80 goes to the bank <span>· merchant’s account → bank</span></h4><p>Stripe sends the payout to the bank account on the connected account: a test IBAN in test mode. This can take from minutes to a few business days. Meanwhile the ledger keeps the amount in <code>platform:payouts_in_transit</code>.</p><p class="c">Done by Stripe</p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Confirm</h3><p>Starts when Stripe reports the payout. Ends with the payout off the ledger’s books and its cash matching the platform’s Stripe balance.</p></div>
+<ol class="steps">
+<li id="s13"><div class="n">13</div><div><h4>Stripe sends payout.paid <span>· merchant’s account → ledger app</span></h4><p>The event belongs to the connected account, so it comes to the Connect endpoint <code>/stripe/connect-webhooks</code>, signed with <code>Stripe:ConnectWebhookSecret</code> and with <code>account</code> = <code>acct_…</code>. The handler finds the ledger’s payout by <code>metadata[ledger_payout]</code>; a payout without it, made in Stripe’s dashboard say, is ignored. Stripe sends <code>payout.paid</code> when the money is expected to reach the bank. If the bank later sends it back, <code>payout.failed</code> follows, which the ledger refuses for a paid payout and keeps as an issue.</p><p class="c"><code>StripeWebhook → StripeEventHandler (payout.paid)</code></p></div></li>
+<li id="s14"><div class="n">14</div><div><h4>Payout paid <span>· ledger app</span></h4><p>The payout is marked Paid and its entry takes the amount out of in transit and out of cash. The platform’s cash in the ledger is now €1.45, the same as its Stripe balance. If this webhook were lost, hourly reconciliation would replay the account’s events, and a payout still in transit after 3 days is finished by asking Stripe what became of its transfer and payout.</p><p class="c"><code>PaymentsService.ConfirmPayoutAsync; StripeReconciler</code></p></div></li>
+</ol></div>
+</div></section>
+
+<section class="band note"><div class="wrap">
+<h2>The merchant gets €96.80 of €100.00</h2>
+<div class="split" role="img" aria-label="Of 100 euros: 96.80 to the merchant, 1.75 to Stripe, 1.45 kept by the platform.">
+<div style="flex:96.8;background:var(--head)">Merchant €96.80</div>
+<div style="flex:1.75;background:var(--car)" title="Stripe €1.75"></div>
+<div style="flex:1.45;background:var(--mute)" title="Platform €1.45"></div>
+</div>
+<ul class="keys">
+<li><b>€96.80</b><span>to the merchant: €100.00 less the platform’s fee of 2.9% + €0.30</span></li>
+<li><b style="color:var(--car)">€1.75</b><span>to Stripe, taken from the charge before it reaches the platform’s balance (example)</span></li>
+<li><b>€1.45</b><span>kept by the platform: €3.20 fee revenue less €1.75 processor fees</span></li>
+</ul>
+</div></section>
+
+<section class="band note"><div class="wrap">
+<h2>What the ledger books</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Step</th><th>Booked by</th><th>Debit</th><th>Credit</th></tr></thead>
+<tbody id="posts"></tbody>
+</table></div>
+<p class="small">Each entry is booked once per row, whatever retries Stripe or the jobs make: the journal’s unique index refuses a second one. After the last step, <code>platform:cash</code> holds €1.45, the same as the platform’s Stripe balance.</p>
+</div></section>
+
+<section class="band note"><div class="wrap">
+<h2>When it does not go this way</h2>
+<div class="cols">
+<div><h3>The bank refuses the payout</h3><p><code>payout.failed</code> leaves a Return in the outbox: the transfer is reversed, so the money is back on the platform’s balance, and only then is the payout booked as failed, returning €96.80 to <code>merchant:{id}:available</code> for the next run.</p></div>
+<div><h3>The customer disputes</h3><p><code>charge.dispute.funds_withdrawn</code> opens a chargeback: the amount and the platform’s €15.00 fee come off the merchant’s available balance, and Stripe’s dispute fee goes to processor fees. <code>funds_reinstated</code> wins it back; a lost dispute books nothing more.</p></div>
+<div><h3>A webhook is lost or early</h3><p>An event about something the ledger does not know yet gets a 500, and Stripe sends it again. Hourly reconciliation replays each account’s recent events, finishes payouts stuck in transit by asking Stripe what happened, and reports any cash difference it cannot explain.</p></div>
+<div><h3>The merchant cannot be paid</h3><p>Until Stripe sets <code>payouts_enabled</code> on their account (<code>account.updated</code>), the payout job passes them by and their available balance waits. A refused transfer fails the payout at once, with no money moved.</p></div>
+</div>
+</div></section>
+
+<script>
+{
+// Lanes: name, x, header width.
+const L=[['Customer',85,150],['Ledger app',310,190],['Platform’s Stripe account',530,196],['Merchant’s Stripe account',750,196],['Merchant’s bank',945,150]];
+const X=i=>L[i][1];
+// Steps: kind (c call, e event, m money, j journal entry, n change inside Stripe), from lane, to lane, label, detail.
+const S=[
+ ['m',0,2,'€100.00','card payment, PaymentIntent pi_…'],
+ ['n',2,2,'Charge succeeds','€98.25 pending, after fee €1.75'],
+ ['e',2,1,'payment_intent.succeeded','metadata.merchant = acct_…'],
+ ['c',1,2,'GET /v1/payment_intents/pi_…','returns fee, available_on'],
+ ['j',1,1,'Capture','SettlesOn = available_on'],
+ ['n',2,2,'available_on reached','€98.25 available'],
+ ['j',1,1,'Settle','SettlesOn has passed'],
+ ['j',1,1,'Payout','+ outbox Send row'],
+ ['c',1,2,'POST /v1/transfers','key po_…:transfer'],
+ ['m',2,3,'€96.80','Transfer to acct_…'],
+ ['c',1,3,'POST /v1/payouts','Stripe-Account: acct_…, key po_…:payout'],
+ ['m',3,4,'€96.80','Payout to the bank account'],
+ ['e',3,1,'payout.paid','metadata.ledger_payout = po_…'],
+ ['j',1,1,'Payout paid','status Paid'],
+];
+// Phases: name, what starts it, first and last step.
+const PH=[['Take the payment','starts when the customer pays',0,4],['Settle','starts on Stripe’s available_on date',5,6],['Pay out','starts with the daily payout run',7,11],['Confirm','starts when Stripe reports the payout',12,13]];
+// Runs of the ledger app: what, how it is started, first and last step.
+const RUN=[['webhook handler','/stripe/webhooks',2,4],['settle job','every 15 min',6,6],['payout job','hourly, once a day',7,7],['outbox runner','every 5 s',8,10],['webhook handler','/stripe/connect-webhooks',12,13]];
+// The merchant's €96.80 after each step: in the ledger, and in reality.
+const LB=[[0,3,'not booked',''],[4,5,'pending','owed, not payable'],[6,6,'available','owed, payable'],[7,12,'in transit','being paid out'],[13,13,'paid out','off the books']];
+const MB=[[0,0,'paying','customer’s card'],[1,4,'pending','platform account'],[5,8,'available','platform account'],[9,10,'transferred','merchant’s account'],[11,11,'in transit','to the bank'],[12,13,'paid','merchant’s bank']];
+const C1=[1045,128],C2=[1183,128],W=1320,G=58,PH_H=34,MONO='font-family="ui-monospace,Consolas,monospace"';
+
+let y=66;const R=[],B=[];
+PH.forEach(([n,w,a,b],p)=>{const top=y,bg=p%2?'var(--bg)':'var(--band)';y+=PH_H;for(let i=a;i<=b;i++){R[i]={t:y,c:y+G/2,b:y+G,bg};y+=G}B.push([n,w,top,y,bg])});
+const H=y+14;
+
+const tx=(x,y,s,o,bg)=>`<text x="${x}" y="${y}" ${o} paint-order="stroke" stroke="${bg}" stroke-width="5" stroke-linejoin="round">${s}</text>`;
+const bands=B.map(([n,w,t0,t1,bg])=>`<rect x="0" y="${t0}" width="${W}" height="${t1-t0}" fill="${bg}"/><line x1="0" x2="${W}" y1="${t0}" y2="${t0}" stroke="var(--line)"/>`).join('');
+// Drawn last, over the lifelines.
+const titles=B.map(([n,w,t0,t1,bg])=>`<text x="6" y="${t0+22}" font-size="14" paint-order="stroke" stroke="${bg}" stroke-width="5" stroke-linejoin="round"><tspan font-weight="600">${n}</tspan><tspan fill="var(--mute)" font-size="13"> · ${w}</tspan></text>`).join('');
+const lanes=L.map(([n,x,w],i)=>`<line x1="${x}" x2="${x}" y1="52" y2="${H-6}" stroke="var(--line)" stroke-width="${i===1?3:1.5}" ${i===1?'':'stroke-dasharray="4 4"'}/>
+<rect x="${x-w/2}" y="12" width="${w}" height="40" rx="6" fill="var(--head)"/><text x="${x}" y="37" text-anchor="middle" font-size="13" font-weight="600" fill="#fff">${n}</text>`).join('');
+const colHead=([x0,w],n)=>`<rect x="${x0+4}" y="12" width="${w-8}" height="40" rx="6" fill="var(--bg)" stroke="var(--head)" stroke-width="1.5"/><text x="${x0+w/2}" y="37" text-anchor="middle" font-size="13" font-weight="600">${n}</text>`;
+const divider=`<line x1="1030" x2="1030" y1="12" y2="${H-6}" stroke="var(--line)"/>`+colHead(C1,'Ledger says')+colHead(C2,'Money really is');
+
+const head=(x,y,d,col,open)=>open?`<path d="M${x-d*12} ${y-6}L${x} ${y}L${x-d*12} ${y+6}" fill="none" stroke="${col}" stroke-width="1.6"/>`:`<path d="M${x} ${y}l${-d*13} -6v12z" fill="${col}"/>`;
+const arrow=(k,x1,x2,y)=>{const d=x2>x1?1:-1,m=k==='m',col=m?'var(--car)':'var(--pru)',e=x2-d*4;
+ return `<line x1="${x1+d*4}" x2="${e-d*(k==='e'?2:10)}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="${m?3.5:1.6}" ${k==='e'?'stroke-dasharray="7 5"':''}/>`+head(e,y,d,col,k==='e')};
+
+const runs=RUN.map(([n,how,a,b])=>{const t0=R[a].t+6,t1=R[b].b-6,mid=(t0+t1)/2,bg=R[a].bg;
+ return `<path d="M214 ${t0}h-6V${t1}h6" fill="none" stroke="var(--mute)" stroke-width="1.4"/>`+tx(200,mid-2,n,'text-anchor="end" font-size="12.5" font-weight="600"',bg)+tx(200,mid+14,how,`text-anchor="end" font-size="11" fill="var(--mute)" ${how.startsWith('/')?MONO:''}`,bg)}).join('');
+
+const steps=S.map(([k,a,b,lab,sub],i)=>{const {c,bg}=R[i];
+ const num=`<a href="#s${i+1}"><circle cx="22" cy="${c}" r="11" fill="var(--bg)" stroke="var(--mute)"/><text x="22" y="${c+4}" text-anchor="middle" font-size="12" fill="var(--mute)">${i+1}</text></a>`;
+ if(k==='j'||k==='n'){const x=X(a),j=k==='j',w=j?190:196;
+  return num+`<rect x="${x-w/2}" y="${c-21}" width="${w}" height="42" rx="6" fill="${j?'var(--card)':'var(--lane)'}" stroke="${j?'var(--pru)':'var(--line)'}" stroke-width="${j?1.6:1}"/>
+<text x="${x}" y="${c-3}" text-anchor="middle" font-size="13" font-weight="${j?600:400}">${lab}</text><text x="${x}" y="${c+14}" text-anchor="middle" font-size="11.5" fill="var(--mute)">${sub}</text>`}
+ const m=k==='m',mid=(X(a)+X(b))/2;
+ return num+arrow(k,X(a),X(b),c+4)
+  +tx(mid,c-7,lab,m?'text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--car)"':`text-anchor="middle" font-size="12" ${MONO}`,bg)
+  +tx(mid,c+20,sub,'text-anchor="middle" font-size="11.5" fill="var(--mute)"',bg)}).join('');
+
+const seg=([x0,w],[a,b,main,sub],fill,col)=>{const t0=R[a].t+5,t1=R[b].b-5,cx=x0+w/2,cy=(t0+t1)/2,none=!sub;
+ return `<rect x="${x0+4}" y="${t0}" width="${w-8}" height="${t1-t0}" rx="6" fill="${none?'none':fill}" stroke="${none?'var(--line)':'none'}" ${none?'stroke-dasharray="4 4"':''}/>
+<text x="${cx}" y="${none?cy+5:cy-2}" text-anchor="middle" font-size="13" font-weight="600" fill="${none?'var(--mute)':col}">${main}</text>${none?'':`<text x="${cx}" y="${cy+14}" text-anchor="middle" font-size="11.5" fill="var(--mute)">${sub}</text>`}`};
+const state=LB.map(s=>seg(C1,s,'var(--lfill)','var(--pru)')).join('')+MB.map(s=>seg(C2,s,'var(--mfill)','var(--car)')).join('');
+
+const svg=document.getElementById('seq');
+svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
+svg.setAttribute('fill','currentColor');
+svg.innerHTML=bands+lanes+divider+state+runs+steps+titles;
+
+const P=[
+ ['5 · Capture','webhook handler, on payment_intent.succeeded','cash 98.25<br>processor fees 1.75','merchant pending 96.80<br>fee revenue 3.20'],
+ ['7 · Settle','settle job, once available_on has passed','merchant pending 96.80','merchant available 96.80'],
+ ['8 · Payout','payout job, once a day; nothing sent to Stripe yet','merchant available 96.80','payouts in transit 96.80'],
+ ['14 · Payout paid','webhook handler, on payout.paid','payouts in transit 96.80','cash 96.80'],
+];
+document.getElementById('posts').innerHTML=P.map(r=>`<tr>${r.map((c,i)=>`<td>${i===0?`<b>${c}</b>`:c}</td>`).join('')}</tr>`).join('');
+}
+</script>
+</body>
+</html>

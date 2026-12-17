@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stripe reconciliation flow</title>
+<meta name="claude:search" content="Sequence diagram of one reconciliation run of a payout ledger connected to Stripe Connect: replay missed events, restart the outbox, finish stuck payouts, retry refused events and compare cash. Swimlanes for the caller, the ledger database, the ledger app and the platform's and merchant's Stripe accounts, with two columns for what each part repairs and what it leaves to a person, then each step explained with the code that does it and a table of what drifts and what happens.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#e4e7ee);--mute:light-dark(#5b6170,#9aa1b0);--line:light-dark(#d5d8de,#2c313b);--car:light-dark(#c1121f,#ff6b74);--pru:light-dark(#0b4f8a,#6aaee8);--head:light-dark(#0b4f8a,#163a5c);--card:light-dark(#fff,#151920);--lane:light-dark(#eef1f5,#1a2029);--band:light-dark(#f6f8fb,#131820);--lfill:light-dark(#e4eef8,#14283d);--mfill:light-dark(#fbe7e8,#3b171c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Literata,Georgia,serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:600;font-size:clamp(32px,4.4vw,48px);line-height:1.05;margin:0 0 12px}
+h2{font-weight:600;font-size:24px;line-height:1.15;margin:0 0 16px}
+p.lede{max-width:68ch;margin:0;color:var(--mute)}
+.scroll{overflow-x:auto}
+figure{margin:16px 0 0}
+svg#seq{display:block;width:100%;min-width:1000px;height:auto;font-family:Literata,Georgia,serif}
+figcaption{max-width:76ch;margin-top:12px;color:var(--mute);font-size:15px}
+.key{display:flex;flex-wrap:wrap;gap:8px 28px;list-style:none;padding:0;margin:24px 0 0;font-size:14px;color:var(--mute)}
+.key li{display:flex;align-items:center;gap:8px}
+.key svg{width:44px;height:18px;flex:none}
+.note{border-top:1px solid var(--line)}
+code{font-size:.9em;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:8px 16px 8px 0;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--mute);font-size:14px}
+td.left{color:var(--car)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px 48px}
+.cols h3{font-size:18px;margin:0 0 4px;font-weight:600}
+.cols p{margin:0;max-width:60ch}
+.phase{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.6fr);gap:8px 48px;border-top:2px solid var(--ink);padding-top:16px;margin-top:32px}
+.phase h3{font-size:22px;line-height:1.15;margin:0 0 6px;font-weight:600}
+.phase .ph p{margin:0;color:var(--mute);max-width:40ch}
+@media(max-width:820px){.phase{grid-template-columns:minmax(0,1fr)}}
+ol.steps{list-style:none;margin:0;padding:0}
+.steps li{display:grid;grid-template-columns:40px minmax(0,1fr);gap:12px;padding:14px 0;border-top:1px solid var(--line);scroll-margin-top:16px}
+.steps li:first-child{border-top:0;padding-top:0}
+.steps li:target{background:var(--lfill)}
+.steps .n{font-size:26px;line-height:1.1;font-weight:600;color:var(--pru)}
+.steps .r .n{color:var(--car)}
+.steps h4{margin:0 0 4px;font-size:18px;font-weight:600;line-height:1.3}
+.steps h4 span{font-weight:400;font-size:14px;color:var(--mute)}
+.steps p{margin:0;max-width:72ch}
+.steps p.c{margin-top:6px;font-size:14px;color:var(--mute)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>How reconciliation brings the ledger back in line with Stripe</h1>
+<p class="lede">Webhooks can be lost, early or refused, and the outbox can give up. Every hour, reconciliation repairs what Stripe’s own records explain, through the same use cases as the webhooks so nothing is booked twice, and leaves the rest to a person. It only reads from Stripe, and it never books a guess.</p>
+<ul class="key" aria-label="Key">
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="32" y1="9" y2="9" stroke="var(--pru)" stroke-width="1.6"/><path d="M42 9l-12 -6v12z" fill="var(--pru)"/></svg>Stripe API call, read only</li>
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="34" y1="9" y2="9" stroke="var(--mute)" stroke-width="1.2"/><path d="M42 9l-10 -5v10z" fill="var(--mute)"/></svg>Inside the ledger: database or caller</li>
+<li><svg viewBox="0 0 44 18"><rect x="2" y="2" width="40" height="14" rx="4" fill="var(--card)" stroke="var(--pru)" stroke-width="1.6"/></svg>Books through the usual use cases</li>
+<li><svg viewBox="0 0 44 18"><rect x="2" y="2" width="40" height="14" rx="4" fill="var(--card)" stroke="var(--mute)" stroke-dasharray="4 3"/></svg>Checks, books nothing</li>
+<li><svg viewBox="0 0 44 18"><line x1="2" x2="32" y1="9" y2="9" stroke="var(--car)" stroke-width="1.6"/><path d="M42 9l-12 -6v12z" fill="var(--car)"/></svg>Left to a person</li>
+</ul>
+<figure>
+<div class="scroll"><svg id="seq" role="img" aria-label="One reconciliation run. Start: the hourly job or a person runs it. Replay missed events: for the platform and then each merchant's account, the reconciler reads its cursor, lists Stripe's events since then, runs them through the webhook handlers and saves the cursor. Restart the outbox: instructions that gave up are set to pending again. Finish stuck payouts: for payouts in transit over 3 days it looks up their transfer and payout at Stripe and confirms, returns or fails them. Retry refused events: refused events go through the handlers again. Compare cash: it reads the ledger's cash and Stripe's balance and compares. Report: differences go back to the caller and the log."></svg></div>
+<figcaption>Time runs down; a step’s number links to how it is done. The two columns on the right say what each part can repair by itself, and what it leaves to a person: those go in the run’s report and the error log, every run, until someone fixes the cause. Every call to Stripe is a read; what reconciliation restarts is sent later by the outbox runner.</figcaption>
+</figure>
+</div></header>
+
+<section class="band note" id="steps"><div class="wrap">
+<h2>Each step, and how it is done</h2>
+
+<div class="phase"><div class="ph"><h3>Start</h3><p>Every hour, or whenever someone asks. A run can be repeated at any time: each part only finishes what is unfinished.</p></div>
+<ol class="steps">
+<li id="s1"><div class="n">1</div><div><h4>A run starts <span>· caller → ledger app</span></h4><p>The reconcile job starts a run every hour (<code>ReconcileInterval</code>). It can also be run by hand: <code>POST /reconcile</code> returns the report, and <code>dotnet run -- reconcile</code> prints it. The parts below run in this order, and each use case they call has its own scope and transaction.</p><p class="c"><code>ReconcileJob → StripeReconciler.RunAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Replay missed events</h3><p>Runs Stripe’s recent events through the webhook handlers again, for the platform and then for each merchant’s account. Catches webhooks that never arrived.</p></div>
+<ol class="steps">
+<li id="s2"><div class="n">2</div><div><h4>Read the cursor <span>· ledger app → database</span></h4><p>Each account has a row in <code>StripeEventCursors</code>: <code>platform</code> for the platform’s own events, and one per merchant <code>acct_…</code>. Its <code>ReadUpTo</code> is the time of the last event replayed. An account without a row starts one day back (<code>FirstReplayWindow</code>), not the 30 days Stripe keeps, so a reused test account’s old events are left alone.</p><p class="c"><code>StripeReconciler.ReplayEventsAsync</code></p></div></li>
+<li id="s3"><div class="n">3</div><div><h4>List the platform’s events <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/events</code> for events created after <code>ReadUpTo</code> less 5 minutes, page by page. The overlap catches events Stripe listed late. Stripe lists newest first; the reconciler sorts them oldest first, so they run in the order they happened.</p><p class="c"><code>StripeGateway.ListEventsAsync</code></p></div></li>
+<li id="s4"><div class="n">4</div><div><h4>Run them through the webhook handlers <span>· ledger app</span></h4><p>Each event goes through <code>StripeEventProcessor</code>, exactly as a webhook would. An event booked already changes nothing: the use cases find the row, and the journal’s unique index allows one entry per operation and row. A refused event is kept as an issue, for step 13. An event about something not known yet, a dispute before its payment say, stops this account’s replay there, and the report says so.</p><p class="c"><code>StripeEventProcessor.ProcessAsync → StripeEventHandler</code></p></div></li>
+<li id="s5"><div class="n">5</div><div><h4>Save the cursor <span>· ledger app → database</span></h4><p><code>ReadUpTo</code> moves to the last event that ran. If the replay stopped, it stays before the event that stopped it, so the next run starts there again.</p><p class="c"><code>StripeReconciler.ReplayEventsAsync</code></p></div></li>
+<li id="s6"><div class="n">6</div><div><h4>The same for each merchant’s account <span>· ledger app → merchant’s account</span></h4><p>Steps 2 to 5 again for each merchant, with the header <code>Stripe-Account: acct_…</code>. These are the connected account’s own events, such as <code>payout.paid</code>, <code>payout.failed</code> and <code>account.updated</code>, which otherwise reach the ledger by the Connect webhook.</p><p class="c"><code>StripeGateway.ListEventsAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Restart the outbox</h3><p>Instructions to Stripe that gave up after 8 temporary errors in a row get another chance.</p></div>
+<ol class="steps">
+<li id="s7"><div class="n">7</div><div><h4>Requeue what gave up <span>· ledger app → database</span></h4><p>An <code>Outbox</code> row with status GaveUp is set back to Pending, with its attempts at zero and due now; the outbox runner picks it up within seconds, outside this run. Nothing is made twice, even if the first attempt was a day ago: the payout’s idempotency keys cover a retry for 24 hours, and “if you reuse a key after Stripe removes it, Stripe treats the request as new,” so the runner first looks for a Transfer and a Payout already made for the payout, with the lookups of steps 9 and 10.</p><p class="c"><code>StripeReconciler.RequeueGivenUpInstructionsAsync → OutboxInstruction.Requeue</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Finish stuck payouts</h3><p>A payout the ledger still has in transit after 3 days is settled by what Stripe did with its transfer and payout.</p></div>
+<ol class="steps">
+<li id="s8"><div class="n">8</div><div><h4>Find payouts stuck in transit <span>· ledger app → database</span></h4><p>Payouts with status InTransit created more than 3 days ago (<code>StuckPayoutAge</code>), with their Send row in the outbox.</p><p class="c"><code>StripeReconciler.ResolveStuckPayoutsAsync → PaymentsService.GetPayoutsInTransitAsync</code></p></div></li>
+<li id="s9"><div class="n">9</div><div><h4>Look for its Transfer <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/transfers</code> with <code>transfer_group</code> = the payout’s id. No transfer and a Send row that failed: Stripe refused it, so the payout is failed and the money returns to the merchant’s available balance. No transfer otherwise: reported, as the ledger cannot tell what happened.</p><p class="c"><code>StripeGateway.FindTransferAsync</code></p></div></li>
+<li id="s10"><div class="n">10</div><div><h4>Look for its Payout <span>· ledger app → merchant’s account</span></h4><p><code>GET /v1/payouts</code> on the merchant’s account, for payouts made since the ledger’s payout, until one’s <code>metadata[ledger_payout]</code> is the payout’s id; Stripe cannot filter payouts by metadata. Transferred but no payout found: reported.</p><p class="c"><code>StripeGateway.FindConnectedPayoutAsync</code></p></div></li>
+<li id="s11"><div class="n">11</div><div><h4>Settle it by Stripe’s answer <span>· ledger app</span></h4><p><code>paid</code>: the payout is confirmed, as <code>payout.paid</code> would have. <code>failed</code> or <code>canceled</code>: a Return goes in the outbox, as <code>payout.failed</code> would have; the runner reverses the transfer, then fails the payout. Still <code>pending</code> or <code>in_transit</code>: noted, and looked at again next run.</p><p class="c"><code>PaymentsService.ConfirmPayoutAsync / ReportPayoutFailedAsync / FailPayoutAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Retry refused events</h3><p>Events the ledger refused may be allowed now, once their cause is gone.</p></div>
+<ol class="steps">
+<li id="s12"><div class="n">12</div><div><h4>Read the open issues <span>· ledger app → database</span></h4><p>The rows of <code>StripeEventIssues</code> not resolved yet, oldest first, each with the event’s full payload as Stripe sent it.</p><p class="c"><code>StripeReconciler.RetryIssuesAsync</code></p></div></li>
+<li id="s13"><div class="n">13</div><div><h4>Run them through the handlers again <span>· ledger app</span></h4><p>Each payload goes through <code>StripeEventProcessor</code> again. Booked now, because the merchant has been registered since, say: the issue is marked resolved. Still refused, such as a refund, which this sample does not book: reported, every run, until a person deals with it.</p><p class="c"><code>StripeEventProcessor.ProcessAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Compare cash</h3><p>After the repairs, the platform’s Stripe balance should be what the ledger says it is. This part books nothing.</p></div>
+<ol class="steps">
+<li id="s14"><div class="n">14</div><div><h4>Read what the ledger expects <span>· ledger app → database</span></h4><p>The balance of <code>platform:cash</code>, and the amounts of payouts still in transit whose Send row is done. Their money has left Stripe’s platform balance already, but leaves the ledger’s cash only when the payout is confirmed.</p><p class="c"><code>StripeReconciler.CompareAsync</code></p></div></li>
+<li id="s15"><div class="n">15</div><div><h4>Read Stripe’s balance <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/balance</code>: available plus pending, in the configured currency.</p><p class="c"><code>StripeGateway.GetPlatformBalanceAsync</code></p></div></li>
+<li id="s16"><div class="n">16</div><div><h4>Compare <span>· ledger app</span></h4><p>Stripe’s balance should equal the ledger’s cash less what was transferred for payouts in transit. Any other amount is reported with its sign, never booked: a person finds the cause and corrects it. A payout whose Transfer is made but whose Payout is still being retried shows here until its Send row is done.</p><p class="c"><code>StripeReconciler.CompareAsync</code></p></div></li>
+</ol></div>
+
+<div class="phase"><div class="ph"><h3>Report</h3><p>What was repaired, and every difference left.</p></div>
+<ol class="steps">
+<li id="s17" class="r"><div class="n">17</div><div><h4>Report back <span>· ledger app → caller</span></h4><p>The report lists the actions (events replayed, rows requeued, payouts settled, issues resolved, the cash compared) and the differences. Each difference is also logged as an error. A run with no differences is clean.</p><p class="c"><code>ReconciliationReport</code></p></div></li>
+</ol></div>
+</div></section>
+
+<section class="band note"><div class="wrap">
+<h2>What drifts, and what happens</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>What went wrong</th><th>Found in step</th><th>Repaired</th><th>Left to a person</th></tr></thead>
+<tbody>
+<tr><td>A webhook never arrived: the endpoint was down or its secret wrong</td><td>3, 6</td><td>The event is booked as if it had arrived, within the hour</td><td class="left"></td></tr>
+<tr><td>An event came before what it refers to: a dispute before its payment</td><td>4</td><td>Booked once its payment is known; the replay waits for it</td><td class="left">Reported while it waits</td></tr>
+<tr><td>The outbox gave up after 8 temporary errors</td><td>7</td><td>Tried again; what Stripe made on an earlier attempt is found, not made again</td><td class="left"></td></tr>
+<tr><td><code>payout.paid</code> or <code>payout.failed</code> was missed and not replayed</td><td>10, 11</td><td>Confirmed, or returned, after 3 days</td><td class="left"></td></tr>
+<tr><td>Stripe refused a transfer, but the payout stayed in transit</td><td>9</td><td>Failed; the money returns to the merchant’s available balance</td><td class="left"></td></tr>
+<tr><td>A payout has no transfer and no failed Send row, or a transfer but no payout</td><td>9, 10</td><td></td><td class="left">Reported every run</td></tr>
+<tr><td>A payment came in before its merchant was registered</td><td>13</td><td>Booked once the merchant is registered</td><td class="left"></td></tr>
+<tr><td>A refund: not in this sample</td><td>13, 16</td><td></td><td class="left">Reported as refused and as a cash difference</td></tr>
+<tr><td>Stripe charged or moved money the ledger does not know about: a fee not tied to a charge or dispute, a change in Stripe’s dashboard</td><td>16</td><td></td><td class="left">Reported as a cash difference</td></tr>
+</tbody>
+</table></div>
+</div></section>
+
+<section class="band note"><div class="wrap">
+<h2>Rules it keeps</h2>
+<div class="cols">
+<div><h3>It only reads Stripe</h3><p>Every call it makes is a GET. What it restarts, the outbox runner sends later, after looking for what Stripe made on an earlier attempt.</p></div>
+<div><h3>It repairs through the usual use cases</h3><p>Replayed and retried events go through the webhook handlers, and stuck payouts through the payout use cases, so every rule applies and nothing is booked twice.</p></div>
+<div><h3>It never books a guess</h3><p>Where Stripe’s records do not explain a difference, it reports it and changes nothing. A person finds the cause and corrects it.</p></div>
+<div><h3>It runs on one instance</h3><p>Runs can repeat safely, but two at once on different machines were not planned for: their cursors and requeues could cross.</p></div>
+</div>
+</div></section>
+
+<script>
+{
+// Lanes: name, x, header width.
+const L=[['Caller',70,120],['Ledger database',265,170],['Ledger app',470,170],['Platform’s Stripe account',690,196],['Merchant’s Stripe account',910,196]];
+const X=i=>L[i][1];
+// Steps: kind (c Stripe call, d inside the ledger, j books through use cases, k checks only, r report), from lane, to lane, label, detail.
+const S=[
+ ['d',0,2,'run','hourly job, POST /reconcile or reconcile'],
+ ['d',2,1,'read cursor','StripeEventCursors: platform'],
+ ['c',2,3,'GET /v1/events','created after ReadUpTo − 5 min'],
+ ['j',2,2,'Webhook handlers','booked already: no change'],
+ ['d',2,1,'save cursor','ReadUpTo = last event run'],
+ ['c',2,4,'GET /v1/events','Stripe-Account: acct_…, then 2–5'],
+ ['d',2,1,'Outbox: GaveUp → Pending','attempts start over'],
+ ['d',2,1,'read Payouts','in transit for over 3 days'],
+ ['c',2,3,'GET /v1/transfers','transfer_group = po_…'],
+ ['c',2,4,'GET /v1/payouts','Stripe-Account: acct_…, find po_…'],
+ ['j',2,2,'Payout use cases','confirm, return or fail'],
+ ['d',2,1,'read StripeEventIssues','not resolved yet'],
+ ['j',2,2,'Webhook handlers','booked now: resolved'],
+ ['d',2,1,'read cash, payouts','in transit with Send done'],
+ ['c',2,3,'GET /v1/balance','available + pending'],
+ ['k',2,2,'Stripe = expected?','cash − transferred'],
+ ['r',2,0,'report','differences logged as errors'],
+];
+// Phases: name, what it covers, first and last step.
+const PH=[['Start','hourly, or by hand',0,0],['Replay missed events','for the platform, then each merchant',1,5],['Restart the outbox','instructions that gave up',6,6],['Finish stuck payouts','in transit for over 3 days',7,10],['Retry refused events','in StripeEventIssues',11,12],['Compare cash','after the repairs',13,15],['Report','to the caller and the log',16,16]];
+// What each part repairs, and what it leaves to a person.
+const FIX=[[1,5,'missed events','booked once each'],[6,6,'given-up rows','run again'],[7,10,'stuck payouts','paid, returned or failed'],[11,12,'refused events','booked if now allowed'],[13,15,'nothing','only compares']];
+const LEFT=[[1,5,'replay stopped','event not known yet'],[6,6,'nothing',''],[7,10,'payout unexplained','no transfer, or no payout'],[11,12,'still refused','a refund, say'],[13,15,'cash difference','Stripe ≠ expected'],[16,16,'all of these','logged as errors']];
+const C1=[1040,160],C2=[1205,160],W=1375,G=58,PH_H=34,MONO='font-family="ui-monospace,Consolas,monospace"';
+
+let y=66;const R=[],B=[];
+PH.forEach(([n,w,a,b],p)=>{const top=y,bg=p%2?'var(--band)':'var(--bg)';y+=PH_H;for(let i=a;i<=b;i++){R[i]={t:y,c:y+G/2,b:y+G,bg};y+=G}B.push([n,w,top,y,bg])});
+const H=y+14;
+
+const tx=(x,y,s,o,bg)=>`<text x="${x}" y="${y}" ${o} paint-order="stroke" stroke="${bg}" stroke-width="5" stroke-linejoin="round">${s}</text>`;
+const bands=B.map(([n,w,t0,t1,bg])=>`<rect x="0" y="${t0}" width="${W}" height="${t1-t0}" fill="${bg}"/><line x1="0" x2="${W}" y1="${t0}" y2="${t0}" stroke="var(--line)"/>`).join('');
+// Drawn last, over the lifelines.
+const titles=B.map(([n,w,t0,t1,bg])=>`<text x="6" y="${t0+22}" font-size="14" paint-order="stroke" stroke="${bg}" stroke-width="5" stroke-linejoin="round"><tspan font-weight="600">${n}</tspan><tspan fill="var(--mute)" font-size="13"> · ${w}</tspan></text>`).join('');
+const lanes=L.map(([n,x,w],i)=>`<line x1="${x}" x2="${x}" y1="52" y2="${H-6}" stroke="var(--line)" stroke-width="${i===2?3:1.5}" ${i===2?'':'stroke-dasharray="4 4"'}/>
+<rect x="${x-w/2}" y="12" width="${w}" height="40" rx="6" fill="var(--head)"/><text x="${x}" y="37" text-anchor="middle" font-size="13" font-weight="600" fill="#fff">${n}</text>`).join('');
+const colHead=([x0,w],n)=>`<rect x="${x0+4}" y="12" width="${w-8}" height="40" rx="6" fill="var(--bg)" stroke="var(--head)" stroke-width="1.5"/><text x="${x0+w/2}" y="37" text-anchor="middle" font-size="13" font-weight="600">${n}</text>`;
+const divider=`<line x1="1028" x2="1028" y1="12" y2="${H-6}" stroke="var(--line)"/>`+colHead(C1,'Repairs')+colHead(C2,'Left to a person');
+
+const arrow=(k,x1,x2,y)=>{const d=x2>x1?1:-1,col=k==='c'?'var(--pru)':k==='r'?'var(--car)':'var(--mute)',e=x2-d*4,thin=k==='d';
+ return `<line x1="${x1+d*4}" x2="${e-d*10}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="${thin?1.2:1.6}"/><path d="M${e} ${y}l${-d*(thin?11:13)} ${thin?-5:-6}v${thin?10:12}z" fill="${col}"/>`};
+
+const steps=S.map(([k,a,b,lab,sub],i)=>{const {c,bg}=R[i];
+ const num=`<a href="#s${i+1}"><circle cx="22" cy="${c}" r="11" fill="var(--bg)" stroke="var(--mute)"/><text x="22" y="${c+4}" text-anchor="middle" font-size="12" fill="var(--mute)">${i+1}</text></a>`;
+ if(k==='j'||k==='k'){const x=X(a),j=k==='j',w=178;
+  return num+`<rect x="${x-w/2}" y="${c-21}" width="${w}" height="42" rx="6" fill="var(--card)" stroke="${j?'var(--pru)':'var(--mute)'}" stroke-width="${j?1.6:1.2}" ${j?'':'stroke-dasharray="5 4"'}/>
+<text x="${x}" y="${c-3}" text-anchor="middle" font-size="13" font-weight="600">${lab}</text><text x="${x}" y="${c+14}" text-anchor="middle" font-size="11.5" fill="var(--mute)">${sub}</text>`}
+ const mid=(X(a)+X(b))/2;
+ const o=k==='c'?`text-anchor="middle" font-size="12" ${MONO}`:k==='r'?'text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--car)"':'text-anchor="middle" font-size="12.5"';
+ return num+arrow(k,X(a),X(b),c+4)+tx(mid,c-7,lab,o,bg)+tx(mid,c+20,sub,'text-anchor="middle" font-size="11.5" fill="var(--mute)"',bg)}).join('');
+
+const seg=([x0,w],[a,b,main,sub],fill,col)=>{const t0=R[a].t+5,t1=R[b].b-5,cx=x0+w/2,cy=(t0+t1)/2,none=main==='nothing';
+ return `<rect x="${x0+4}" y="${t0}" width="${w-8}" height="${t1-t0}" rx="6" fill="${none?'none':fill}" stroke="${none?'var(--line)':'none'}" ${none?'stroke-dasharray="4 4"':''}/>
+<text x="${cx}" y="${sub?cy-2:cy+5}" text-anchor="middle" font-size="13" font-weight="600" fill="${none?'var(--mute)':col}">${main}</text>${sub?`<text x="${cx}" y="${cy+14}" text-anchor="middle" font-size="11.5" fill="var(--mute)">${sub}</text>`:''}`};
+const cols=FIX.map(s=>seg(C1,s,'var(--lfill)','var(--pru)')).join('')+LEFT.map(s=>seg(C2,s,'var(--mfill)','var(--car)')).join('');
+
+const svg=document.getElementById('seq');
+svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
+svg.setAttribute('fill','currentColor');
+svg.innerHTML=bands+lanes+divider+cols+steps+titles;
+}
+</script>
+</body>
+</html>
