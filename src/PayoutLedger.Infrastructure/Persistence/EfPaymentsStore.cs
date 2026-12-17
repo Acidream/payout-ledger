@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using PayoutLedger.Application;
+using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
 using PayoutLedger.Domain.Payments;
 
@@ -50,14 +51,13 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
             1205 // chosen as deadlock victim
             or 2601 or 2627; // duplicate key in a unique index / primary key
 
-
-    public Task<Payment?> FindPaymentAsync(string externalId, CancellationToken cancellationToken) =>
+    public Task<Payment?> FindPaymentAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Payments.SingleOrDefaultAsync(p => p.ExternalId == externalId, cancellationToken);
 
-    public Task<Payout?> FindPayoutAsync(string externalId, CancellationToken cancellationToken) =>
+    public Task<Payout?> FindPayoutAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Payouts.SingleOrDefaultAsync(p => p.ExternalId == externalId, cancellationToken);
 
-    public Task<Chargeback?> FindChargebackAsync(string externalId, CancellationToken cancellationToken) =>
+    public Task<Chargeback?> FindChargebackAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Chargebacks.SingleOrDefaultAsync(c => c.ExternalId == externalId, cancellationToken);
 
     public Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken) =>

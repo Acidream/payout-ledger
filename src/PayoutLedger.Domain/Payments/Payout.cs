@@ -4,73 +4,65 @@ namespace PayoutLedger.Domain.Payments;
 
 public enum PayoutStatus { InTransit, Paid, Failed }
 
-public sealed class Payout
+public sealed class Payout : ExternallyIdentified
 {
-    private Payout() => ExternalId = MerchantId = null!; // for EF Core
+    private Payout() { } // for loading from the store
 
-    private Payout(string externalId, string merchantId, decimal amount) =>
-        (ExternalId, MerchantId, Amount) = (externalId, merchantId, amount);
+    private Payout(ExternalId externalId, MerchantId merchantId, decimal amount) : base(externalId) =>
+        (MerchantId, Amount) = (merchantId, amount);
 
-    /// <summary>The database's own id, assigned when this is added to the store; 0 until then.</summary>
-    public long Id { get; private set; }
-
-    /// <summary>The id it has outside this system; see <see cref="Domain.ExternalId"/>.</summary>
-    public string ExternalId { get; private set; }
-    public string MerchantId { get; private set; }
+    public MerchantId MerchantId { get; private set; }
     public decimal Amount { get; private set; }
     public PayoutStatus Status { get; private set; } = PayoutStatus.InTransit;
 
     /// <summary>
     /// Pays out the whole available balance, or returns null when it is below the minimum,
-    /// including when chargebacks made it negative: that debt is carried forward and later
+    /// including when chargebacks made it zero or negative: that debt is carried forward and later
     /// sales pay it back before the merchant is paid again.
     /// </summary>
-    public static Payout? Create(string externalId, string merchantId, decimal available, FeeSchedule fees)
+    /// <param name="available">The merchant's available balance, locked so no other unit pays it out too.</param>
+    public static Payout? Create(ExternalId externalId, MerchantId merchantId, AccountBalance available, FeeSchedule fees)
     {
-        Domain.ExternalId.Require(externalId, "payout");
-        return available < fees.MinimumPayout ? null : new Payout(externalId, merchantId, available);
+        if (available.Account != Accounts.MerchantAvailable(merchantId))
+            throw new DomainException($"A payout to {merchantId} is paid from their available balance, not {available.Account}.");
+        var owed = Accounts.OwedToMerchant(available.Balance);
+        return owed < fees.MinimumPayout ? null : new Payout(externalId, merchantId, owed);
     }
 
+    public bool IsFor(MerchantId merchantId) => MerchantId == merchantId;
+
     /// <summary>Dr merchant available, Cr payouts in transit.</summary>
-    public Posting[] CreatedPostings() =>
+    public EntryToPost CreatedEntry() => new(EntrySource.Payout(Id), $"Payout {ExternalId} to {MerchantId}",
     [
         Posting.Debit(Accounts.MerchantAvailable(MerchantId), Amount),
         Posting.Credit(Accounts.PayoutsInTransit, Amount),
-    ];
+    ]);
 
-    /// <summary>The bank confirmed the transfer. Returns false if already paid (a retry).</summary>
-    public bool MarkPaid()
-    {
-        if (Status == PayoutStatus.Paid)
-            return false;
-        if (Status != PayoutStatus.InTransit)
-            throw new DomainException($"Payout {ExternalId} is {Status} and cannot become Paid.");
-        Status = PayoutStatus.Paid;
-        return true;
-    }
-
-    /// <summary>Dr payouts in transit, Cr cash.</summary>
-    public Posting[] PaidPostings() =>
+    /// <summary>
+    /// The bank confirmed the transfer: Dr payouts in transit, Cr cash.
+    /// Returns null if already paid (a retry).
+    /// </summary>
+    public EntryToPost? MarkPaid() => MoveTo(PayoutStatus.Paid) ? new(EntrySource.PayoutPaid(Id), $"Payout {ExternalId} paid",
     [
         Posting.Debit(Accounts.PayoutsInTransit, Amount),
         Posting.Credit(Accounts.Cash, Amount),
-    ];
+    ]) : null;
 
-    /// <summary>The bank returned the transfer. Returns false if already failed (a retry).</summary>
-    public bool MarkFailed()
-    {
-        if (Status == PayoutStatus.Failed)
-            return false;
-        if (Status != PayoutStatus.InTransit)
-            throw new DomainException($"Payout {ExternalId} is {Status} and cannot become Failed.");
-        Status = PayoutStatus.Failed;
-        return true;
-    }
-
-    /// <summary>Dr payouts in transit, Cr merchant available: the money goes back.</summary>
-    public Posting[] FailedPostings() =>
+    /// <summary>
+    /// The bank returned the transfer: Dr payouts in transit, Cr merchant available, so the money
+    /// goes back. Returns null if already failed (a retry).
+    /// </summary>
+    public EntryToPost? MarkFailed() => MoveTo(PayoutStatus.Failed) ? new(EntrySource.PayoutFailed(Id), $"Payout {ExternalId} failed, funds returned",
     [
         Posting.Debit(Accounts.PayoutsInTransit, Amount),
         Posting.Credit(Accounts.MerchantAvailable(MerchantId), Amount),
-    ];
+    ]) : null;
+
+    private bool MoveTo(PayoutStatus target)
+    {
+        if (!StatusChange.IsDue(Status, PayoutStatus.InTransit, target, $"Payout {ExternalId}"))
+            return false;
+        Status = target;
+        return true;
+    }
 }

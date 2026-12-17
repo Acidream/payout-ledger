@@ -4,19 +4,29 @@ namespace PayoutLedger.Domain.Tests;
 
 public class JournalEntryTests
 {
-    private static JournalEntry Create(params Posting[] postings) =>
-        JournalEntry.Create(EntrySource.Capture(1), "test", DateTimeOffset.UnixEpoch, postings);
+    private static readonly Posting[] TenToFees = [Posting.Debit(Accounts.Cash, 10m), Posting.Credit(Accounts.FeeRevenue, 10m)];
+
+    private static JournalEntry Create(params Posting[] postings) => Create(EntrySource.Capture(1), postings);
+
+    private static JournalEntry Create(EntrySource source, params Posting[] postings) =>
+        JournalEntry.Create(new EntryToPost(source, "test", postings), DateTimeOffset.UnixEpoch);
 
     [Fact]
     public void Source_gives_the_operation_and_its_ids()
     {
-        var entry = JournalEntry.Create(EntrySource.ChargebackWon(chargebackId: 3, paymentId: 1), "test",
-            DateTimeOffset.UnixEpoch, [Posting.Debit(Accounts.Cash, 10m), Posting.Credit(Accounts.FeeRevenue, 10m)]);
+        var entry = Create(EntrySource.ChargebackWon(chargebackId: 3, paymentId: 1), TenToFees);
 
         Assert.Equal(
             (OperationType.ChargebackWon, 1L, (long?)null, 3L),
             (entry.OperationType, entry.PaymentId, entry.PayoutId, entry.ChargebackId));
-        Assert.Throws<DomainException>(() => EntrySource.Payout(0)); // not added to the store yet
+        Assert.Throws<DomainException>(() => Create(EntrySource.Payout(0), TenToFees)); // not added to the store yet
+    }
+
+    [Fact]
+    public void Every_operation_names_its_rows()
+    {
+        Assert.All(Enum.GetValues<OperationType>(), operation => Assert.NotEqual(0, (int)EntrySource.RowsNamedBy(operation)));
+        Assert.Equal(SourceRows.Payment | SourceRows.Chargeback, EntrySource.RowsNamedBy(OperationType.ChargebackOpened));
     }
 
     [Fact]

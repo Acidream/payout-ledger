@@ -6,7 +6,7 @@ namespace PayoutLedger.Domain.Ledger;
 /// </summary>
 public sealed class AccountBalance
 {
-    private AccountBalance() => Account = null!; // for EF Core
+    private AccountBalance() => Account = null!; // for loading from the store
 
     public AccountBalance(Account account) => Account = account;
 

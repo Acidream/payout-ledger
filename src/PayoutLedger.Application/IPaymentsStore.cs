@@ -1,3 +1,4 @@
+using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
 using PayoutLedger.Domain.Payments;
 
@@ -29,9 +30,9 @@ public interface IPaymentsStore
     Task<T> InTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken);
 
     // Found by the id they have outside this system, which is what callers know.
-    Task<Payment?> FindPaymentAsync(string externalId, CancellationToken cancellationToken);
-    Task<Payout?> FindPayoutAsync(string externalId, CancellationToken cancellationToken);
-    Task<Chargeback?> FindChargebackAsync(string externalId, CancellationToken cancellationToken);
+    Task<Payment?> FindPaymentAsync(ExternalId externalId, CancellationToken cancellationToken);
+    Task<Payout?> FindPayoutAsync(ExternalId externalId, CancellationToken cancellationToken);
+    Task<Chargeback?> FindChargebackAsync(ExternalId externalId, CancellationToken cancellationToken);
 
     /// <summary>By the database's own id, as another row refers to it.</summary>
     Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken);
@@ -41,6 +42,8 @@ public interface IPaymentsStore
     /// <summary>
     /// The account's balance row, <b>locked until the unit ends</b>: other units that lock it wait.
     /// Created at zero if the account has none yet. Only call it inside <see cref="InTransactionAsync{T}"/>.
+    /// A unit that locks several balances locks them in ordinal order of their codes, so two units
+    /// never wait for each other in a circle (a deadlock).
     /// </summary>
     Task<AccountBalance> LockBalanceAsync(Account account, CancellationToken cancellationToken);
 

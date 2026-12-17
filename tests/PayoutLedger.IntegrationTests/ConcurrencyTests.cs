@@ -63,6 +63,49 @@ public class ConcurrencyTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Same_capture_delivered_at_once_posts_once()
+    {
+        // Guarded by the unique ExternalId: all read "no payment p1 yet" and insert it; the losers
+        // hit the index, run again, find p1 and return it. Captured once first, so the balance rows
+        // exist and the racers collide on the payment, not on creating those.
+        await _ledger.Run(s => s.RecordCaptureAsync("p0", M, 100m));
+
+        var captures = await Task.WhenAll(Enumerable.Range(1, 5)
+            .Select(_ => Task.Run(() => _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m)))));
+
+        Assert.Single(captures.Select(p => (p.Id, p.ExternalId)).Distinct());
+        Assert.Equal(2, (await _ledger.Run(s => s.GetJournalAsync())).Count);
+        Assert.Equal(2 * 96.80m, await _ledger.Run(s => s.GetPendingBalanceAsync(M)));
+    }
+
+    [Fact]
+    public async Task Unit_chosen_as_deadlock_victim_is_run_again()
+    {
+        // The use cases lock balances in code order, so they do not deadlock on them; these two
+        // units lock two balances in opposite orders on purpose. Each holds one and waits for the
+        // other: SQL Server picks a victim and rolls it back, and the store runs it again.
+        await Sale("p1", 100m); // so both balance rows exist
+        var attempts = 0;
+        TaskCompletionSource[] holding = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+
+        Task<int> Unit(int me, Account first, Account second) => _ledger.RunStore(store => store.InTransactionAsync(async ct =>
+        {
+            Interlocked.Increment(ref attempts);
+            await store.LockBalanceAsync(first, ct);
+            holding[me].TrySetResult();
+            await holding[1 - me].Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await store.LockBalanceAsync(second, ct);
+            return 0;
+        }, CancellationToken.None));
+
+        await Task.WhenAll(
+            Task.Run(() => Unit(0, Accounts.Cash, Accounts.FeeRevenue)),
+            Task.Run(() => Unit(1, Accounts.FeeRevenue, Accounts.Cash)));
+
+        Assert.Equal(3, attempts); // both finished, one of them on its second run
+    }
+
+    [Fact]
     public async Task Confirm_and_fail_of_one_payout_at_once_only_one_wins()
     {
         // Guarded by the payout's version: both read "in transit"; the second to save must lose,

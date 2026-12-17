@@ -2,19 +2,14 @@ using PayoutLedger.Domain.Ledger;
 
 namespace PayoutLedger.Domain.Payments;
 
-public sealed class Payment
+public sealed class Payment : ExternallyIdentified
 {
-    private Payment() => ExternalId = MerchantId = null!; // for EF Core
+    private Payment() { } // for loading from the store
 
-    private Payment(string externalId, string merchantId, decimal gross, decimal fee) =>
-        (ExternalId, MerchantId, Gross, Fee) = (externalId, merchantId, gross, fee);
+    private Payment(ExternalId externalId, MerchantId merchantId, decimal gross, decimal fee) : base(externalId) =>
+        (MerchantId, Gross, Fee) = (merchantId, gross, fee);
 
-    /// <summary>The database's own id, assigned when this is added to the store; 0 until then.</summary>
-    public long Id { get; private set; }
-
-    /// <summary>The id it has outside this system; see <see cref="Domain.ExternalId"/>.</summary>
-    public string ExternalId { get; private set; }
-    public string MerchantId { get; private set; }
+    public MerchantId MerchantId { get; private set; }
     public decimal Gross { get; private set; }
     public decimal Fee { get; private set; }
     public decimal Net => Gross - Fee;
@@ -23,11 +18,9 @@ public sealed class Payment
     /// <summary>Amount under open or lost chargebacks; never more than <see cref="Gross"/>.</summary>
     public decimal Disputed { get; private set; }
 
-    public static Payment Capture(string externalId, string merchantId, decimal gross, FeeSchedule fees)
+    public static Payment Capture(ExternalId externalId, MerchantId merchantId, decimal gross, FeeSchedule fees)
     {
-        Domain.ExternalId.Require(externalId, "payment");
-        if (gross <= 0)
-            throw new DomainException("A captured amount must be positive.");
+        Money.RequirePositive(gross, "A captured amount");
 
         var fee = fees.ProcessingFee(gross);
         if (fee >= gross)
@@ -36,36 +29,35 @@ public sealed class Payment
         return new Payment(externalId, merchantId, gross, fee);
     }
 
-    public bool IsSameCapture(string merchantId, decimal gross) => MerchantId == merchantId && Gross == gross;
+    public bool IsSameCapture(MerchantId merchantId, decimal gross) => MerchantId == merchantId && Gross == gross;
 
     /// <summary>Dr cash (gross), Cr merchant pending (net), Cr fee revenue (fee).</summary>
-    public Posting[] CapturePostings() =>
+    public EntryToPost CapturedEntry() => new(EntrySource.Capture(Id), $"Capture {ExternalId} for {MerchantId}",
     [
         Posting.Debit(Accounts.Cash, Gross),
         Posting.Credit(Accounts.MerchantPending(MerchantId), Net),
         Posting.Credit(Accounts.FeeRevenue, Fee),
-    ];
+    ]);
 
-    /// <summary>Returns false if it was already settled (a retry).</summary>
-    public bool Settle()
+    /// <summary>
+    /// Dr merchant pending, Cr merchant available: the net becomes payable.
+    /// Returns null if it was already settled (a retry).
+    /// </summary>
+    public EntryToPost? Settle()
     {
         if (Settled)
-            return false;
+            return null;
         Settled = true;
-        return true;
+        return new(EntrySource.Settle(Id), $"Settle {ExternalId}",
+        [
+            Posting.Debit(Accounts.MerchantPending(MerchantId), Net),
+            Posting.Credit(Accounts.MerchantAvailable(MerchantId), Net),
+        ]);
     }
-
-    /// <summary>Dr merchant pending, Cr merchant available.</summary>
-    public Posting[] SettlePostings() =>
-    [
-        Posting.Debit(Accounts.MerchantPending(MerchantId), Net),
-        Posting.Credit(Accounts.MerchantAvailable(MerchantId), Net),
-    ];
 
     internal void AddDispute(decimal amount)
     {
-        if (amount <= 0)
-            throw new DomainException("A chargeback amount must be positive.");
+        Money.RequirePositive(amount, "A chargeback amount");
         if (Disputed + amount > Gross)
             throw new DomainException($"Chargebacks on {ExternalId} would exceed its amount {Gross}.");
         Disputed += amount;

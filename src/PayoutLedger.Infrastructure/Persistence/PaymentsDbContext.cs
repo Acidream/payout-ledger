@@ -18,8 +18,10 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         configurationBuilder.Properties<Account>().HaveConversion<AccountConverter>().HaveMaxLength(200);
-        // Money is exact: decimal(19,4) keeps every cent (and sub-cent inputs) without rounding.
-        configurationBuilder.Properties<decimal>().HavePrecision(19, 4);
+        configurationBuilder.Properties<ExternalId>().HaveConversion<ExternalIdConverter>().HaveMaxLength(ExternalId.MaxLength);
+        configurationBuilder.Properties<MerchantId>().HaveConversion<MerchantIdConverter>().HaveMaxLength(MerchantId.MaxLength);
+        // Money is exact: the domain refuses amounts with more places than the column keeps.
+        configurationBuilder.Properties<decimal>().HavePrecision(19, Money.Places);
     }
 
     /// <summary>
@@ -35,7 +37,6 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
         modelBuilder.Entity<Payment>(payment =>
         {
             HasIds(payment, "PaymentIds");
-            payment.Property(p => p.MerchantId).IsRequired();
             payment.Ignore(p => p.Net);
             payment.Property<byte[]>(VersionColumn).IsRowVersion();
         });
@@ -107,29 +108,31 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
         });
     }
 
-    /// <summary>Which of PaymentId, PayoutId and ChargebackId each operation sets; the others stay null.</summary>
+    /// <summary>
+    /// Which of PaymentId, PayoutId and ChargebackId each operation sets, the others staying null:
+    /// written from <see cref="EntrySource.RowsNamedBy"/>, one clause per set of rows.
+    /// </summary>
     private static readonly string EntrySourceCheck = string.Join(" OR ",
-        Sets([OperationType.Capture, OperationType.Settle], payment: true),
-        Sets([OperationType.Payout, OperationType.PayoutPaid, OperationType.PayoutFailed], payout: true),
-        Sets([OperationType.ChargebackOpened, OperationType.ChargebackWon], payment: true, chargeback: true));
+        Enum.GetValues<OperationType>().GroupBy(EntrySource.RowsNamedBy).Select(g => OperationIdsClause(g, g.Key)));
 
-    private static string Sets(OperationType[] types, bool payment = false, bool payout = false, bool chargeback = false) =>
-        $"([OperationTypeId] IN ({string.Join(", ", types.Select(t => (int)t))})"
-        + $" AND [PaymentId] IS {(payment ? "NOT " : "")}NULL"
-        + $" AND [PayoutId] IS {(payout ? "NOT " : "")}NULL"
-        + $" AND [ChargebackId] IS {(chargeback ? "NOT " : "")}NULL)";
+    private static string OperationIdsClause(IEnumerable<OperationType> operations, SourceRows named) =>
+        $"([OperationTypeId] IN ({string.Join(", ", operations.Select(t => (int)t))})"
+        + $" AND [PaymentId] IS {(named.HasFlag(SourceRows.Payment) ? "NOT " : "")}NULL"
+        + $" AND [PayoutId] IS {(named.HasFlag(SourceRows.Payout) ? "NOT " : "")}NULL"
+        + $" AND [ChargebackId] IS {(named.HasFlag(SourceRows.Chargeback) ? "NOT " : "")}NULL)";
 
     /// <summary>
     /// A numeric primary key from a HiLo sequence, so EF Core assigns it on Add, before the save,
     /// and the journal entry of the same unit can name the row. Plus the outside id, unique.
     /// </summary>
-    private static void HasIds<T>(EntityTypeBuilder<T> row, string sequence) where T : class
+    private static void HasIds<T>(EntityTypeBuilder<T> row, string sequence) where T : ExternallyIdentified
     {
-        row.HasKey("Id");
-        row.Property<long>("Id").UseHiLo(sequence);
-        row.Property<string>(nameof(Payment.ExternalId)).HasMaxLength(ExternalId.MaxLength);
-        row.HasIndex(nameof(Payment.ExternalId)).IsUnique();
+        row.HasKey(r => r.Id);
+        row.Property(r => r.Id).UseHiLo(sequence);
+        row.HasIndex(r => r.ExternalId).IsUnique();
     }
 
     private sealed class AccountConverter() : ValueConverter<Account, string>(a => a.Code, code => new Account(code));
+    private sealed class ExternalIdConverter() : ValueConverter<ExternalId, string>(id => id.Value, value => new ExternalId(value));
+    private sealed class MerchantIdConverter() : ValueConverter<MerchantId, string>(id => id.Value, value => new MerchantId(value));
 }

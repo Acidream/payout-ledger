@@ -2,21 +2,21 @@ namespace PayoutLedger.Domain.Ledger;
 
 /// <summary>
 /// One balanced, immutable ledger entry. It names the operation it records and the payment, payout
-/// or chargeback it was for (see <see cref="EntrySource"/>); the database allows one entry per
+/// or chargeback it was for (see <see cref="EntrySource"/>); the store allows one entry per
 /// operation and row, so a retried webhook or job cannot post twice.
 /// </summary>
 public sealed class JournalEntry
 {
     private readonly List<Posting> _postings = [];
 
-    private JournalEntry() => Description = null!; // for EF Core
+    private JournalEntry() => Description = null!; // for loading from the store
 
     private JournalEntry(EntrySource source, string description, DateTimeOffset postedAt) =>
         (OperationType, PaymentId, PayoutId, ChargebackId, Description, PostedAt) =
             (source.OperationType, source.PaymentId, source.PayoutId, source.ChargebackId,
                 description, postedAt);
 
-    /// <summary>Assigned by the database, in posting order.</summary>
+    /// <summary>Assigned by the store, in posting order.</summary>
     public long Sequence { get; private set; }
 
     public OperationType OperationType { get; private set; }
@@ -34,9 +34,11 @@ public sealed class JournalEntry
     public DateTimeOffset PostedAt { get; private set; }
     public IReadOnlyList<Posting> Postings => _postings;
 
-    public static JournalEntry Create(
-        EntrySource source, string description, DateTimeOffset postedAt, IReadOnlyList<Posting> postings)
+    public static JournalEntry Create(EntryToPost toPost, DateTimeOffset postedAt)
     {
+        var (source, description, postings) = toPost;
+        if (!source.NamesStoredRows)
+            throw new DomainException($"{source} names a row that has not been added to the store.");
         if (postings.Count < 2)
             throw new DomainException("An entry needs at least two postings.");
         if (postings.Any(p => p.Amount == 0))

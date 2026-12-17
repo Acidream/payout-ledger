@@ -21,11 +21,17 @@ public static class Accounts
     public static readonly Account FeeRevenue = new("platform:fee_revenue");
 
     /// <summary>Captured but not yet settled: owed to the merchant, not payable yet.</summary>
-    public static Account MerchantPending(string merchantId) => new($"merchant:{merchantId}:pending");
+    public static Account MerchantPending(MerchantId merchant) => new($"merchant:{merchant}:pending");
 
     /// <summary>
     /// Settled and payable. Owed to the merchant, so normally negative in ledger terms.
     /// Chargebacks can push it past zero: the merchant then owes the platform.
     /// </summary>
-    public static Account MerchantAvailable(string merchantId) => new($"merchant:{merchantId}:available");
+    public static Account MerchantAvailable(MerchantId merchant) => new($"merchant:{merchant}:available");
+
+    /// <summary>
+    /// What the platform owes the merchant on one of their accounts, given its ledger balance:
+    /// the sign flipped, as money owed is a credit. Negative when the merchant owes the platform.
+    /// </summary>
+    public static decimal OwedToMerchant(decimal ledgerBalance) => -ledgerBalance;
 }

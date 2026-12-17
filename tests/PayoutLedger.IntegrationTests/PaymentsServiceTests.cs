@@ -9,6 +9,7 @@ namespace PayoutLedger.IntegrationTests;
 public class PaymentsServiceTests : IAsyncLifetime
 {
     private const string M = "m1";
+    private static readonly MerchantId Merchant = new(M);
     private readonly SqlServerLedger _ledger = new();
 
     public Task InitializeAsync() => _ledger.InitializeAsync();
@@ -43,7 +44,7 @@ public class PaymentsServiceTests : IAsyncLifetime
         var entry = Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
         Assert.Equal((OperationType.Capture, (long?)payment.Id), (entry.OperationType, entry.PaymentId));
         Assert.Equal(
-            [(Accounts.Cash, 100m), (Accounts.MerchantPending(M), -96.80m), (Accounts.FeeRevenue, -3.20m)],
+            [(Accounts.Cash, 100m), (Accounts.MerchantPending(Merchant), -96.80m), (Accounts.FeeRevenue, -3.20m)],
             entry.Postings.OrderBy(p => p.Line).Select(p => (p.Account, p.Amount)));
     }
 
@@ -118,6 +119,29 @@ public class PaymentsServiceTests : IAsyncLifetime
         await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m));
 
         await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.RecordCaptureAsync("p1", M, 101m)));
+    }
+
+    [Fact]
+    public async Task Payout_retried_for_another_merchant_is_refused()
+    {
+        await Sale("p1", 100m);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+
+        Assert.NotNull(await _ledger.Run(s => s.CreatePayoutAsync("po1", M))); // a plain retry returns it
+        await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.CreatePayoutAsync("po1", "m2")));
+    }
+
+    [Fact]
+    public async Task Chargeback_retried_with_other_data_is_refused()
+    {
+        await Sale("p1", 100m);
+        await Sale("p2", 100m);
+        await _ledger.Run(s => s.OpenChargebackAsync("cb1", "p1", 40m));
+
+        Assert.Equal(40m, (await _ledger.Run(s => s.OpenChargebackAsync("cb1", "p1", 40m))).Amount); // a plain retry
+        await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.OpenChargebackAsync("cb1", "p1", 50m)));
+        await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.OpenChargebackAsync("cb1", "p2", 40m)));
+        Assert.Equal(2 * 96.80m - 55m, await Available()); // two sales, one chargeback of 40 + 15 fee
     }
 
     [Fact]
@@ -208,19 +232,6 @@ public class PaymentsServiceTests : IAsyncLifetime
         Assert.Equal(entries, (await _ledger.Run(s => s.GetJournalAsync())).Count);
         Assert.Equal(ChargebackStatus.Lost, (await _ledger.Run(s => s.GetChargebackAsync("cb1"))).Status);
         await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.WinChargebackAsync("cb1")));
-    }
-
-    [Fact]
-    public async Task Same_capture_delivered_concurrently_posts_once()
-    {
-        // All 10 see "no payment p1 yet" and insert it; the losers hit its unique index, run
-        // again, find p1 and return it.
-        var captures = await Task.WhenAll(Enumerable.Range(1, 10)
-            .Select(_ => Task.Run(() => _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m)))));
-
-        Assert.Single(captures.Select(p => (p.Id, p.ExternalId)).Distinct());
-        Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
-        Assert.Equal(96.80m, await _ledger.Run(s => s.GetPendingBalanceAsync(M)));
     }
 
     [Fact]

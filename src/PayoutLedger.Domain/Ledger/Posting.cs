@@ -3,7 +3,7 @@ namespace PayoutLedger.Domain.Ledger;
 /// <summary>A signed amount on one account: positive is a debit, negative is a credit.</summary>
 public sealed class Posting
 {
-    private Posting() => Account = null!; // for EF Core
+    private Posting() => Account = null!; // for loading from the store
 
     private Posting(Account account, decimal amount) => (Account, Amount) = (account, amount);
 

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using PayoutLedger.Application;
+using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
 using PayoutLedger.Domain.Payments;
 
@@ -31,11 +32,11 @@ internal sealed class SlowReads(IPaymentsStore inner, TimeSpan pause) : IPayment
 
     public Task<AccountBalance> LockBalanceAsync(Account account, CancellationToken cancellationToken) =>
         Slow(inner.LockBalanceAsync(account, cancellationToken), cancellationToken);
-    public Task<Payment?> FindPaymentAsync(string id, CancellationToken cancellationToken) =>
+    public Task<Payment?> FindPaymentAsync(ExternalId id, CancellationToken cancellationToken) =>
         Slow(inner.FindPaymentAsync(id, cancellationToken), cancellationToken);
-    public Task<Payout?> FindPayoutAsync(string id, CancellationToken cancellationToken) =>
+    public Task<Payout?> FindPayoutAsync(ExternalId id, CancellationToken cancellationToken) =>
         Slow(inner.FindPayoutAsync(id, cancellationToken), cancellationToken);
-    public Task<Chargeback?> FindChargebackAsync(string id, CancellationToken cancellationToken) =>
+    public Task<Chargeback?> FindChargebackAsync(ExternalId id, CancellationToken cancellationToken) =>
         Slow(inner.FindChargebackAsync(id, cancellationToken), cancellationToken);
     public Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken) =>
         Slow(inner.FindPaymentByIdAsync(id, cancellationToken), cancellationToken);
