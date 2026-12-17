@@ -20,7 +20,7 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
         //
         // The loser of any race (changed version, deadlock, the same webhook inserting the same
         // payment twice) is rolled back and runs again. On the second run it reads what the winner
-        // wrote: the idempotency checks make it a no-op, or a domain rule refuses it.
+        // wrote: the one-entry-per-operation checks make it a no-op, or a domain rule refuses it.
         for (var attempt = 1; ; attempt++)
         {
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -51,17 +51,24 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
             or 2601 or 2627; // duplicate key in a unique index / primary key
 
 
-    public Task<Payment?> FindPaymentAsync(string id, CancellationToken cancellationToken) =>
+    public Task<Payment?> FindPaymentAsync(string externalId, CancellationToken cancellationToken) =>
+        db.Payments.SingleOrDefaultAsync(p => p.ExternalId == externalId, cancellationToken);
+
+    public Task<Payout?> FindPayoutAsync(string externalId, CancellationToken cancellationToken) =>
+        db.Payouts.SingleOrDefaultAsync(p => p.ExternalId == externalId, cancellationToken);
+
+    public Task<Chargeback?> FindChargebackAsync(string externalId, CancellationToken cancellationToken) =>
+        db.Chargebacks.SingleOrDefaultAsync(c => c.ExternalId == externalId, cancellationToken);
+
+    public Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken) =>
         db.Payments.FindAsync([id], cancellationToken).AsTask();
 
-    public Task<Payout?> FindPayoutAsync(string id, CancellationToken cancellationToken) =>
-        db.Payouts.FindAsync([id], cancellationToken).AsTask();
-
-    public Task<Chargeback?> FindChargebackAsync(string id, CancellationToken cancellationToken) =>
-        db.Chargebacks.FindAsync([id], cancellationToken).AsTask();
-
-    public Task<JournalEntry?> FindEntryAsync(string idempotencyKey, CancellationToken cancellationToken) =>
-        db.JournalEntries.FirstOrDefaultAsync(e => e.IdempotencyKey == idempotencyKey, cancellationToken);
+    public Task<JournalEntry?> FindEntryAsync(EntrySource source, CancellationToken cancellationToken) =>
+        db.JournalEntries.FirstOrDefaultAsync(e =>
+            e.OperationType == source.OperationType
+            && e.PaymentId == source.PaymentId
+            && e.PayoutId == source.PayoutId
+            && e.ChargebackId == source.ChargebackId, cancellationToken);
 
     // UPDLOCK: no other unit can lock (and so update) the row until this transaction ends.
     // HOLDLOCK: the same for a row that does not exist yet, so two units cannot both create it.

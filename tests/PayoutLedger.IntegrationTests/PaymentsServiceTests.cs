@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using PayoutLedger.Application;
 using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
@@ -37,13 +38,68 @@ public class PaymentsServiceTests : IAsyncLifetime
     [Fact]
     public async Task Journal_reads_back_with_postings_in_order()
     {
-        await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m));
+        var payment = await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m));
 
         var entry = Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
-        Assert.Equal("capture:p1", entry.IdempotencyKey);
+        Assert.Equal((OperationType.Capture, (long?)payment.Id), (entry.OperationType, entry.PaymentId));
         Assert.Equal(
             [(Accounts.Cash, 100m), (Accounts.MerchantPending(M), -96.80m), (Accounts.FeeRevenue, -3.20m)],
             entry.Postings.OrderBy(p => p.Line).Select(p => (p.Account, p.Amount)));
+    }
+
+    [Fact]
+    public async Task Each_entry_names_its_operation_and_the_rows_it_posted_for()
+    {
+        await Sale("p1", 100m);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await _ledger.Run(s => s.ConfirmPayoutAsync("po1"));
+        await _ledger.Run(s => s.OpenChargebackAsync("cb1", "p1", 40m));
+        await _ledger.Run(s => s.WinChargebackAsync("cb1"));
+        var p1 = (await _ledger.Run(s => s.GetPaymentAsync("p1"))).Id;
+        var po1 = (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Id;
+        var cb1 = (await _ledger.Run(s => s.GetChargebackAsync("cb1"))).Id;
+
+        Assert.Equal(
+            [
+                (OperationType.Capture, p1, null, null),
+                (OperationType.Settle, p1, null, null),
+                (OperationType.Payout, null, po1, null),
+                (OperationType.PayoutPaid, null, po1, null),
+                (OperationType.ChargebackOpened, p1, null, cb1),
+                (OperationType.ChargebackWon, p1, null, cb1),
+            ],
+            (await _ledger.Run(s => s.GetJournalAsync()))
+                .Select(e => (e.OperationType, e.PaymentId, e.PayoutId, e.ChargebackId)));
+    }
+
+    [Fact]
+    public async Task Database_itself_refuses_a_second_entry_and_one_without_its_row()
+    {
+        var p1 = (await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m))).Id;
+        await using var sql = new SqlConnection(_ledger.ConnectionString);
+        await sql.OpenAsync();
+
+        async Task<SqlException> Insert(int type, long? paymentId) =>
+            await Assert.ThrowsAsync<SqlException>(async () =>
+            {
+                await using var insert = new SqlCommand(
+                    "INSERT INTO JournalEntries (OperationTypeId, PaymentId, Description, PostedAt) " +
+                    "VALUES (@type, @payment, 'by hand', SYSDATETIMEOFFSET())", sql);
+                insert.Parameters.AddWithValue("@type", type);
+                insert.Parameters.AddWithValue("@payment", (object?)paymentId ?? DBNull.Value);
+                await insert.ExecuteNonQueryAsync();
+            });
+
+        Assert.Equal(2601, (await Insert((int)OperationType.Capture, p1)).Number); // posted already
+        Assert.Contains("CK_JournalEntries_Source", (await Insert((int)OperationType.Capture, null)).Message);
+        Assert.Equal(547, (await Insert(99, p1)).Number); // no such operation type
+
+        await using var names = new SqlCommand("SELECT Name FROM OperationTypes ORDER BY Id", sql);
+        await using var reader = await names.ExecuteReaderAsync();
+        var read = new List<string>();
+        while (await reader.ReadAsync())
+            read.Add(reader.GetString(0));
+        Assert.Equal(Enum.GetNames<OperationType>(), read);
     }
 
     [Fact]
@@ -157,12 +213,12 @@ public class PaymentsServiceTests : IAsyncLifetime
     [Fact]
     public async Task Same_capture_delivered_concurrently_posts_once()
     {
-        // All 10 see "no payment p1 yet" and insert it; the losers hit the primary key, run
+        // All 10 see "no payment p1 yet" and insert it; the losers hit its unique index, run
         // again, find p1 and return it.
         var captures = await Task.WhenAll(Enumerable.Range(1, 10)
             .Select(_ => Task.Run(() => _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m)))));
 
-        Assert.All(captures, p => Assert.Equal("p1", p.Id));
+        Assert.Single(captures.Select(p => (p.Id, p.ExternalId)).Distinct());
         Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
         Assert.Equal(96.80m, await _ledger.Run(s => s.GetPendingBalanceAsync(M)));
     }

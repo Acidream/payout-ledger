@@ -24,6 +24,14 @@ public class PaymentsTests
     }
 
     [Fact]
+    public void Outside_ids_must_be_1_to_64_characters()
+    {
+        Assert.Throws<DomainException>(() => Payment.Capture(" ", "m1", 100m, Fees));
+        Assert.Throws<DomainException>(() => Payout.Create(new string('x', 65), "m1", 100m, Fees));
+        Assert.Equal(64, Payment.Capture(new string('x', 64), "m1", 100m, Fees).ExternalId.Length);
+    }
+
+    [Fact]
     public void Payout_needs_at_least_the_minimum()
     {
         Assert.Null(Payout.Create("po1", "m1", 0.99m, Fees));

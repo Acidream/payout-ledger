@@ -13,9 +13,12 @@ public sealed class SqlServerLedger(Action<IServiceCollection>? configure = null
 {
     private ServiceProvider _services = null!;
 
+    /// <summary>The test database, for checks that go around the app straight to SQL.</summary>
+    public string ConnectionString { get; private set; } = null!;
+
     public async Task InitializeAsync()
     {
-        var connectionString = new SqlConnectionStringBuilder(
+        var connectionString = ConnectionString = new SqlConnectionStringBuilder(
             Environment.GetEnvironmentVariable("PAYOUT_LEDGER_TEST_DB") ?? Infrastructure.DependencyInjection.LocalDbConnectionString)
         {
             InitialCatalog = $"PayoutLedgerTest_{Guid.NewGuid():N}",

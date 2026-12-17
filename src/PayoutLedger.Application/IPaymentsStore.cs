@@ -28,10 +28,15 @@ public interface IPaymentsStore
     /// </summary>
     Task<T> InTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken);
 
-    Task<Payment?> FindPaymentAsync(string id, CancellationToken cancellationToken);
-    Task<Payout?> FindPayoutAsync(string id, CancellationToken cancellationToken);
-    Task<Chargeback?> FindChargebackAsync(string id, CancellationToken cancellationToken);
-    Task<JournalEntry?> FindEntryAsync(string idempotencyKey, CancellationToken cancellationToken);
+    // Found by the id they have outside this system, which is what callers know.
+    Task<Payment?> FindPaymentAsync(string externalId, CancellationToken cancellationToken);
+    Task<Payout?> FindPayoutAsync(string externalId, CancellationToken cancellationToken);
+    Task<Chargeback?> FindChargebackAsync(string externalId, CancellationToken cancellationToken);
+
+    /// <summary>By the database's own id, as another row refers to it.</summary>
+    Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken);
+    /// <summary>The entry already posted for this operation on this row, if any.</summary>
+    Task<JournalEntry?> FindEntryAsync(EntrySource source, CancellationToken cancellationToken);
 
     /// <summary>
     /// The account's balance row, <b>locked until the unit ends</b>: other units that lock it wait.
@@ -45,6 +50,7 @@ public interface IPaymentsStore
     /// </summary>
     Task<decimal> ReadBalanceAsync(Account account, CancellationToken cancellationToken);
 
+    // Each Add assigns the row's database id at once, so an entry can name it before anything is saved.
     void Add(Payment payment);
     void Add(Payout payout);
     void Add(Chargeback chargeback);

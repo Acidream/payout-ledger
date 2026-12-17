@@ -37,7 +37,7 @@ await Run(async book =>
     await book.SettleAsync("pay_1");
     await book.SettleAsync("pay_2");
     var payout = await book.CreatePayoutAsync("po_1", Merchant);
-    await book.ConfirmPayoutAsync(payout!.Id);
+    await book.ConfirmPayoutAsync(payout!.ExternalId);
     Console.WriteLine($"   paid out {payout.Amount:0.00}");
 });
 await ShowMerchant();
@@ -64,9 +64,9 @@ Step("6. A payout bounces and is sent again");
 await Run(async book =>
 {
     var bounced = await book.CreatePayoutAsync("po_2", Merchant);
-    await book.FailPayoutAsync(bounced!.Id);
+    await book.FailPayoutAsync(bounced!.ExternalId);
     var resent = await book.CreatePayoutAsync("po_3", Merchant);
-    await book.ConfirmPayoutAsync(resent!.Id);
+    await book.ConfirmPayoutAsync(resent!.ExternalId);
     Console.WriteLine($"   po_2 {bounced.Amount:0.00} -> {(await book.GetPayoutAsync("po_2")).Status}");
     Console.WriteLine($"   po_3 {resent.Amount:0.00} -> {(await book.GetPayoutAsync("po_3")).Status}");
 });

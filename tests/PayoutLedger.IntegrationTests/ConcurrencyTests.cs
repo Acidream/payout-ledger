@@ -1,3 +1,4 @@
+using PayoutLedger.Application;
 using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
 using PayoutLedger.Domain.Payments;
@@ -38,8 +39,10 @@ public class ConcurrencyTests : IAsyncLifetime
             }
         })));
 
-    private async Task<string[]> JournalKeys() =>
-        (await _ledger.Run(s => s.GetJournalAsync())).Select(e => e.IdempotencyKey).ToArray();
+    private async Task<(OperationType Type, long? Id)[]> JournalSources() =>
+        (await _ledger.Run(s => s.GetJournalAsync()))
+            .Select(e => (e.OperationType, e.ChargebackId ?? e.PayoutId ?? e.PaymentId))
+            .ToArray();
 
     [Fact]
     public async Task Concurrent_payouts_pay_the_balance_only_once()
@@ -72,11 +75,11 @@ public class ConcurrencyTests : IAsyncLifetime
         Assert.Single(errors, e => e is null);
         Assert.IsType<DomainException>(Assert.Single(errors, e => e is not null));
 
-        var status = (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status;
-        var keys = await JournalKeys();
-        Assert.Equal(status == PayoutStatus.Paid, keys.Contains("payout-paid:po1"));
-        Assert.Equal(status == PayoutStatus.Failed, keys.Contains("payout-failed:po1"));
-        Assert.Equal(status == PayoutStatus.Paid ? 0m : 96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        var payout = await _ledger.Run(s => s.GetPayoutAsync("po1"));
+        var sources = await JournalSources();
+        Assert.Equal(payout.Status == PayoutStatus.Paid, sources.Contains((OperationType.PayoutPaid, payout.Id)));
+        Assert.Equal(payout.Status == PayoutStatus.Failed, sources.Contains((OperationType.PayoutFailed, payout.Id)));
+        Assert.Equal(payout.Status == PayoutStatus.Paid ? 0m : 96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
         Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
     }
 
@@ -93,8 +96,13 @@ public class ConcurrencyTests : IAsyncLifetime
         Assert.Single(errors, e => e is null);
         Assert.IsType<DomainException>(Assert.Single(errors, e => e is not null));
 
-        var opened = (await JournalKeys()).Where(k => k.StartsWith("chargeback:", StringComparison.Ordinal)).ToArray();
-        var winner = Assert.Single(opened) == "chargeback:cb1" ? 60m : 50m;
+        var opened = Assert.Single(await JournalSources(), s => s.Type == OperationType.ChargebackOpened);
+        var cb1 = await _ledger.Run(async s =>
+        {
+            try { return await s.GetChargebackAsync("cb1"); }
+            catch (NotFoundException) { return null; }
+        });
+        var winner = opened.Id == cb1?.Id ? 60m : 50m;
         Assert.Equal(winner, (await _ledger.Run(s => s.GetPaymentAsync("p1"))).Disputed);
         Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
     }
@@ -111,9 +119,10 @@ public class ConcurrencyTests : IAsyncLifetime
         Assert.Single(errors, e => e is null);
         Assert.IsType<DomainException>(Assert.Single(errors, e => e is not null));
 
-        var status = (await _ledger.Run(s => s.GetChargebackAsync("cb1"))).Status;
+        var chargeback = await _ledger.Run(s => s.GetChargebackAsync("cb1"));
+        var status = chargeback.Status;
         Assert.NotEqual(ChargebackStatus.Open, status);
-        Assert.Equal(status == ChargebackStatus.Won, (await JournalKeys()).Contains("chargeback-won:cb1"));
+        Assert.Equal(status == ChargebackStatus.Won, (await JournalSources()).Contains((OperationType.ChargebackWon, chargeback.Id)));
         Assert.Equal(status == ChargebackStatus.Won ? 0m : 100m, (await _ledger.Run(s => s.GetPaymentAsync("p1"))).Disputed);
     }
 }

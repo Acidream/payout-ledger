@@ -5,7 +5,19 @@ namespace PayoutLedger.Domain.Tests;
 public class JournalEntryTests
 {
     private static JournalEntry Create(params Posting[] postings) =>
-        JournalEntry.Create("k1", "test", DateTimeOffset.UnixEpoch, postings);
+        JournalEntry.Create(EntrySource.Capture(1), "test", DateTimeOffset.UnixEpoch, postings);
+
+    [Fact]
+    public void Source_gives_the_operation_and_its_ids()
+    {
+        var entry = JournalEntry.Create(EntrySource.ChargebackWon(chargebackId: 3, paymentId: 1), "test",
+            DateTimeOffset.UnixEpoch, [Posting.Debit(Accounts.Cash, 10m), Posting.Credit(Accounts.FeeRevenue, 10m)]);
+
+        Assert.Equal(
+            (OperationType.ChargebackWon, 1L, (long?)null, 3L),
+            (entry.OperationType, entry.PaymentId, entry.PayoutId, entry.ChargebackId));
+        Assert.Throws<DomainException>(() => EntrySource.Payout(0)); // not added to the store yet
+    }
 
     [Fact]
     public void Rejects_an_entry_that_does_not_balance()

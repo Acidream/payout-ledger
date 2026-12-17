@@ -6,13 +6,20 @@ public enum ChargebackStatus { Open, Won, Lost }
 
 public sealed class Chargeback
 {
-    private Chargeback() => Id = PaymentId = MerchantId = null!; // for EF Core
+    private Chargeback() => ExternalId = MerchantId = null!; // for EF Core
 
-    private Chargeback(string id, Payment payment, decimal amount, decimal fee) =>
-        (Id, PaymentId, MerchantId, Amount, Fee) = (id, payment.Id, payment.MerchantId, amount, fee);
+    private Chargeback(string externalId, Payment payment, decimal amount, decimal fee) =>
+        (ExternalId, PaymentId, MerchantId, Amount, Fee) = (externalId, payment.Id, payment.MerchantId, amount, fee);
 
-    public string Id { get; private set; }
-    public string PaymentId { get; private set; }
+    /// <summary>The database's own id, assigned when this is added to the store; 0 until then.</summary>
+    public long Id { get; private set; }
+
+    /// <summary>The id it has outside this system; see <see cref="Domain.ExternalId"/>.</summary>
+    public string ExternalId { get; private set; }
+
+    /// <summary>The database id of the disputed payment.</summary>
+    public long PaymentId { get; private set; }
+
     public string MerchantId { get; private set; }
     public decimal Amount { get; private set; }
     public decimal Fee { get; private set; }
@@ -22,10 +29,11 @@ public sealed class Chargeback
     /// The card network pulled the money back. It is taken from the merchant's available
     /// balance at once, with the chargeback fee, even if that makes the balance negative.
     /// </summary>
-    public static Chargeback Open(string id, Payment payment, decimal amount, FeeSchedule fees)
+    public static Chargeback Open(string externalId, Payment payment, decimal amount, FeeSchedule fees)
     {
+        Domain.ExternalId.Require(externalId, "chargeback");
         payment.AddDispute(amount);
-        return new Chargeback(id, payment, amount, fees.ChargebackFee);
+        return new Chargeback(externalId, payment, amount, fees.ChargebackFee);
     }
 
     /// <summary>Dr merchant available (amount + fee), Cr cash (amount), Cr fee revenue (fee).</summary>
@@ -43,11 +51,11 @@ public sealed class Chargeback
     public bool Win(Payment payment)
     {
         if (payment.Id != PaymentId)
-            throw new DomainException($"Chargeback {Id} belongs to payment {PaymentId}, not {payment.Id}.");
+            throw new DomainException($"Chargeback {ExternalId} belongs to another payment, not {payment.ExternalId}.");
         if (Status == ChargebackStatus.Won)
             return false;
         if (Status != ChargebackStatus.Open)
-            throw new DomainException($"Chargeback {Id} is {Status} and cannot become Won.");
+            throw new DomainException($"Chargeback {ExternalId} is {Status} and cannot become Won.");
         Status = ChargebackStatus.Won;
         payment.RemoveDispute(Amount);
         return true;
@@ -69,7 +77,7 @@ public sealed class Chargeback
         if (Status == ChargebackStatus.Lost)
             return false;
         if (Status != ChargebackStatus.Open)
-            throw new DomainException($"Chargeback {Id} is {Status} and cannot become Lost.");
+            throw new DomainException($"Chargeback {ExternalId} is {Status} and cannot become Lost.");
         Status = ChargebackStatus.Lost;
         return true;
     }

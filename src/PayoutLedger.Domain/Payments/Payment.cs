@@ -4,12 +4,16 @@ namespace PayoutLedger.Domain.Payments;
 
 public sealed class Payment
 {
-    private Payment() => Id = MerchantId = null!; // for EF Core
+    private Payment() => ExternalId = MerchantId = null!; // for EF Core
 
-    private Payment(string id, string merchantId, decimal gross, decimal fee) =>
-        (Id, MerchantId, Gross, Fee) = (id, merchantId, gross, fee);
+    private Payment(string externalId, string merchantId, decimal gross, decimal fee) =>
+        (ExternalId, MerchantId, Gross, Fee) = (externalId, merchantId, gross, fee);
 
-    public string Id { get; private set; }
+    /// <summary>The database's own id, assigned when this is added to the store; 0 until then.</summary>
+    public long Id { get; private set; }
+
+    /// <summary>The id it has outside this system; see <see cref="Domain.ExternalId"/>.</summary>
+    public string ExternalId { get; private set; }
     public string MerchantId { get; private set; }
     public decimal Gross { get; private set; }
     public decimal Fee { get; private set; }
@@ -19,8 +23,9 @@ public sealed class Payment
     /// <summary>Amount under open or lost chargebacks; never more than <see cref="Gross"/>.</summary>
     public decimal Disputed { get; private set; }
 
-    public static Payment Capture(string id, string merchantId, decimal gross, FeeSchedule fees)
+    public static Payment Capture(string externalId, string merchantId, decimal gross, FeeSchedule fees)
     {
+        Domain.ExternalId.Require(externalId, "payment");
         if (gross <= 0)
             throw new DomainException("A captured amount must be positive.");
 
@@ -28,7 +33,7 @@ public sealed class Payment
         if (fee >= gross)
             throw new DomainException($"The fee {fee} would eat the whole payment.");
 
-        return new Payment(id, merchantId, gross, fee);
+        return new Payment(externalId, merchantId, gross, fee);
     }
 
     public bool IsSameCapture(string merchantId, decimal gross) => MerchantId == merchantId && Gross == gross;
@@ -62,7 +67,7 @@ public sealed class Payment
         if (amount <= 0)
             throw new DomainException("A chargeback amount must be positive.");
         if (Disputed + amount > Gross)
-            throw new DomainException($"Chargebacks on {Id} would exceed its amount {Gross}.");
+            throw new DomainException($"Chargebacks on {ExternalId} would exceed its amount {Gross}.");
         Disputed += amount;
     }
 

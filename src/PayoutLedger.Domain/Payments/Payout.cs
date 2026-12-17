@@ -6,12 +6,16 @@ public enum PayoutStatus { InTransit, Paid, Failed }
 
 public sealed class Payout
 {
-    private Payout() => Id = MerchantId = null!; // for EF Core
+    private Payout() => ExternalId = MerchantId = null!; // for EF Core
 
-    private Payout(string id, string merchantId, decimal amount) =>
-        (Id, MerchantId, Amount) = (id, merchantId, amount);
+    private Payout(string externalId, string merchantId, decimal amount) =>
+        (ExternalId, MerchantId, Amount) = (externalId, merchantId, amount);
 
-    public string Id { get; private set; }
+    /// <summary>The database's own id, assigned when this is added to the store; 0 until then.</summary>
+    public long Id { get; private set; }
+
+    /// <summary>The id it has outside this system; see <see cref="Domain.ExternalId"/>.</summary>
+    public string ExternalId { get; private set; }
     public string MerchantId { get; private set; }
     public decimal Amount { get; private set; }
     public PayoutStatus Status { get; private set; } = PayoutStatus.InTransit;
@@ -21,8 +25,11 @@ public sealed class Payout
     /// including when chargebacks made it negative: that debt is carried forward and later
     /// sales pay it back before the merchant is paid again.
     /// </summary>
-    public static Payout? Create(string id, string merchantId, decimal available, FeeSchedule fees) =>
-        available < fees.MinimumPayout ? null : new Payout(id, merchantId, available);
+    public static Payout? Create(string externalId, string merchantId, decimal available, FeeSchedule fees)
+    {
+        Domain.ExternalId.Require(externalId, "payout");
+        return available < fees.MinimumPayout ? null : new Payout(externalId, merchantId, available);
+    }
 
     /// <summary>Dr merchant available, Cr payouts in transit.</summary>
     public Posting[] CreatedPostings() =>
@@ -37,7 +44,7 @@ public sealed class Payout
         if (Status == PayoutStatus.Paid)
             return false;
         if (Status != PayoutStatus.InTransit)
-            throw new DomainException($"Payout {Id} is {Status} and cannot become Paid.");
+            throw new DomainException($"Payout {ExternalId} is {Status} and cannot become Paid.");
         Status = PayoutStatus.Paid;
         return true;
     }
@@ -55,7 +62,7 @@ public sealed class Payout
         if (Status == PayoutStatus.Failed)
             return false;
         if (Status != PayoutStatus.InTransit)
-            throw new DomainException($"Payout {Id} is {Status} and cannot become Failed.");
+            throw new DomainException($"Payout {ExternalId} is {Status} and cannot become Failed.");
         Status = PayoutStatus.Failed;
         return true;
     }

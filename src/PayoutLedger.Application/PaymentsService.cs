@@ -32,7 +32,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
 
             var payment = Payment.Capture(paymentId, merchantId, gross, fees);
             store.Add(payment);
-            await PostAsync($"capture:{paymentId}", $"Capture {paymentId} for {merchantId}",
+            await PostAsync(EntrySource.Capture(payment.Id), $"Capture {paymentId} for {merchantId}",
                 payment.CapturePostings(), ct);
             return payment;
         }, cancellationToken);
@@ -42,7 +42,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
         {
             var payment = await RequireAsync(store.FindPaymentAsync(paymentId, ct), "payment", paymentId);
             if (payment.Settle())
-                await PostAsync($"settle:{paymentId}", $"Settle {paymentId}", payment.SettlePostings(), ct);
+                await PostAsync(EntrySource.Settle(payment.Id), $"Settle {paymentId}", payment.SettlePostings(), ct);
             return payment;
         }, cancellationToken);
 
@@ -66,7 +66,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
                 return null;
 
             store.Add(payout);
-            await PostAsync($"payout:{payoutId}", $"Payout {payoutId} to {merchantId}", payout.CreatedPostings(), ct);
+            await PostAsync(EntrySource.Payout(payout.Id), $"Payout {payoutId} to {merchantId}", payout.CreatedPostings(), ct);
             return payout;
         }, cancellationToken);
 
@@ -75,7 +75,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
         {
             var payout = await RequireAsync(store.FindPayoutAsync(payoutId, ct), "payout", payoutId);
             if (payout.MarkPaid())
-                await PostAsync($"payout-paid:{payoutId}", $"Payout {payoutId} paid", payout.PaidPostings(), ct);
+                await PostAsync(EntrySource.PayoutPaid(payout.Id), $"Payout {payoutId} paid", payout.PaidPostings(), ct);
             return payout;
         }, cancellationToken);
 
@@ -84,7 +84,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
         {
             var payout = await RequireAsync(store.FindPayoutAsync(payoutId, ct), "payout", payoutId);
             if (payout.MarkFailed())
-                await PostAsync($"payout-failed:{payoutId}", $"Payout {payoutId} failed, funds returned",
+                await PostAsync(EntrySource.PayoutFailed(payout.Id), $"Payout {payoutId} failed, funds returned",
                     payout.FailedPostings(), ct);
             return payout;
         }, cancellationToken);
@@ -99,7 +99,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
             var payment = await RequireAsync(store.FindPaymentAsync(paymentId, ct), "payment", paymentId);
             var chargeback = Chargeback.Open(chargebackId, payment, amount, fees);
             store.Add(chargeback);
-            await PostAsync($"chargeback:{chargebackId}", $"Chargeback {chargebackId} on {paymentId}",
+            await PostAsync(EntrySource.ChargebackOpened(chargeback.Id, payment.Id), $"Chargeback {chargebackId} on {paymentId}",
                 chargeback.OpenedPostings(), ct);
             return chargeback;
         }, cancellationToken);
@@ -108,9 +108,9 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
         store.InTransactionAsync(async ct =>
         {
             var chargeback = await RequireAsync(store.FindChargebackAsync(chargebackId, ct), "chargeback", chargebackId);
-            var payment = await RequireAsync(store.FindPaymentAsync(chargeback.PaymentId, ct), "payment", chargeback.PaymentId);
+            var payment = await RequireAsync(store.FindPaymentByIdAsync(chargeback.PaymentId, ct), "payment", $"#{chargeback.PaymentId}");
             if (chargeback.Win(payment))
-                await PostAsync($"chargeback-won:{chargebackId}", $"Chargeback {chargebackId} won",
+                await PostAsync(EntrySource.ChargebackWon(chargeback.Id, chargeback.PaymentId), $"Chargeback {chargebackId} won",
                     chargeback.WonPostings(), ct);
             return chargeback;
         }, cancellationToken);
@@ -155,14 +155,14 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
     /// Writes one entry and updates the balances. Posting again with the same key and postings
     /// does nothing; the same key with other postings is an error.
     /// </summary>
-    private async Task PostAsync(string idempotencyKey, string description, Posting[] postings, CancellationToken ct)
+    private async Task PostAsync(EntrySource source, string description, Posting[] postings, CancellationToken ct)
     {
-        var entry = JournalEntry.Create(idempotencyKey, description, clock.GetUtcNow(), postings);
+        var entry = JournalEntry.Create(source, description, clock.GetUtcNow(), postings);
 
-        if (await store.FindEntryAsync(idempotencyKey, ct) is { } existing)
+        if (await store.FindEntryAsync(source, ct) is { } existing)
         {
             if (!existing.HasSamePostings(postings))
-                throw new DomainException($"Idempotency key '{idempotencyKey}' was already used for different postings.");
+                throw new DomainException($"{source} was already posted with different postings.");
             return;
         }
 
