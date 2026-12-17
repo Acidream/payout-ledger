@@ -1,5 +1,9 @@
 # Payout ledger sample (.NET 10, Clean Architecture, SQL Server)
 
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
+[![SQL Server](https://img.shields.io/badge/SQL%20Server-LocalDB-CC2927?logo=microsoftsqlserver&logoColor=white)](https://learn.microsoft.com/sql/database-engine/configure-windows/sql-server-express-localdb)
+[![Stripe](https://img.shields.io/badge/Stripe-test%20mode%20only-635BFF?logo=stripe&logoColor=white)](https://docs.stripe.com/connect)
+
 A double-entry ledger for a marketplace: payments are captured and settled, merchants get paid out, and chargebacks pull money back. It runs on its own, or connected to Stripe's test mode (see [Stripe](#stripe)).
 
 ```
