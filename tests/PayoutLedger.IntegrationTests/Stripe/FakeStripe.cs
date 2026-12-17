@@ -36,6 +36,10 @@ internal sealed class FakeStripe : IStripeGateway
     /// <summary>Set to make the next calls of that kind fail.</summary>
     public Exception? FailTransfers { get; set; }
     public Exception? FailConnectedPayouts { get; set; }
+    public Exception? FailReversals { get; set; }
+
+    /// <summary>Connected accounts whose events cannot be listed, and the error listing them throws.</summary>
+    public Dictionary<string, Exception> FailEventListing { get; } = [];
 
     /// <summary>Set to make the next calls of that kind do their work, then fail as if the response were lost on the way back.</summary>
     public Exception? LoseTransferResponses { get; set; }
@@ -50,10 +54,14 @@ internal sealed class FakeStripe : IStripeGateway
             : throw new NotFoundException($"PaymentIntent {paymentIntentId} has no charge yet.");
 
     public Task<AccountFacts> GetAccountAsync(string accountId, CancellationToken cancellationToken) =>
-        Task.FromResult(Accounts[accountId]);
+        Accounts.TryGetValue(accountId, out var account)
+            ? Task.FromResult(account)
+            : throw new StripeRefusedException($"No such account: '{accountId}'");
 
     public Task<IReadOnlyList<Event>> ListEventsAsync(string? account, DateTimeOffset createdAfter, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<Event>>(Events
+        account is not null && FailEventListing.TryGetValue(account, out var error)
+            ? throw error
+            : Task.FromResult<IReadOnlyList<Event>>(Events
             .Where(e => e.Account == account && e.Event.Created > createdAfter.UtcDateTime)
             .Select(e => e.Event)
             .OrderBy(e => e.Created)
@@ -99,6 +107,8 @@ internal sealed class FakeStripe : IStripeGateway
 
     public Task ReverseTransferAsync(string payoutId, CancellationToken cancellationToken)
     {
+        if (FailReversals is { } error)
+            throw error;
         if (Transfers.TryGetValue(payoutId, out var transfer) && transfer.AmountReversed < transfer.Amount)
         {
             Transfers[payoutId] = transfer with { AmountReversed = transfer.Amount };

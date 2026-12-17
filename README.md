@@ -52,6 +52,7 @@ The demo drops and recreates the `PayoutLedger` database on `(localdb)\MSSQLLoca
 | Payout created | merchant available | payouts in transit |
 | Payout paid | payouts in transit | cash |
 | Payout failed | payouts in transit | merchant available |
+| Payout returned (failed after it was paid) | cash | merchant available |
 | Chargeback opened | merchant available (amount + fee), processor fees (processor's dispute fee) | cash (amount + processor's dispute fee), fee revenue (fee) |
 | Chargeback won | cash (amount + processor fee returned) | merchant available (amount), processor fees (returned) |
 
@@ -65,11 +66,13 @@ The design, and why, is in [`docs/stripe-integration.md`](docs/stripe-integratio
 | *(settle job, every 15 min)* | settle payments whose money is available |
 | *(payout job, daily)* | pay out every merchant with payouts enabled; the outbox sends a Transfer, then a Payout on their account |
 | `charge.dispute.funds_withdrawn` / `funds_reinstated` / `closed` (lost) | chargeback opened / won / lost, with Stripe's dispute fee |
-| `payout.paid` / `payout.failed` (connected account) | payout confirmed / transfer reversed, then payout failed |
+| `payout.paid` / `payout.failed` (connected account) | payout confirmed / transfer reversed, then payout failed, or returned if it was paid: a bank can send a payout back days after Stripe called it paid, and events come in any order |
 | `account.updated` (connected account) | `PayoutsEnabled`, read again from Stripe |
 | `charge.refunded` | refused and kept as an issue: refunds are not in this sample |
 
-Webhooks answer 400 for a bad signature, 500 when the event refers to something not known yet (Stripe retries), and 200 otherwise; an event the ledger refuses is kept in `StripeEventIssues`. Reconciliation (hourly, or `reconcile`) replays events the webhooks missed, settles stuck payouts by what Stripe did, retries refused events, and reports any cash difference it cannot explain. It never posts a guess.
+Webhooks answer 400 for a bad signature, 500 when the event refers to something not known yet (Stripe retries), and 200 otherwise; an event the ledger refuses, or whose request to Stripe Stripe refuses, is kept in `StripeEventIssues`. Reconciliation (hourly, or `reconcile`) replays events the webhooks missed, settles stuck payouts by what Stripe did, retries refused events, and reports any cash difference it cannot explain. It never posts a guess. An event that still waits for something an hour after it happened is kept as an issue, so replay goes on past it; a step that fails is reported and the run goes on with the next.
+
+`/merchants`, `/merchants/{id}/payouts` and `/reconcile` answer requests from this machine only, as the sample has no sign-in; the webhooks are open, checked by Stripe's signature.
 
 Run it against your Stripe test account (a platform with Connect enabled), with the [Stripe CLI](https://docs.stripe.com/stripe-cli) forwarding events:
 
@@ -97,7 +100,7 @@ dotnet run -- reconcile
 
 A larger drawing of the same schema, with notes on what it does not show, is in [`er-diagram.html`](er-diagram.html): open it in a browser.
 
-Money columns are `decimal(19,4)`. `Merchants`, `Payments`, `Payouts`, `Chargebacks`, `OperationTypes` (names of the journal's operations), `JournalEntries`, `Postings` (one row per line of an entry) and `AccountBalances` (running balance per account, updated in the same transaction as the entry). The Stripe integration adds `Outbox` (what Stripe must do for a payout, saved with its entry), `StripeEventIssues` (events the ledger refused) and `StripeEventCursors` (how far reconciliation has replayed each account's events); they have no foreign keys and are left out of the diagram below.
+Money columns are `decimal(19,4)`. `Merchants`, `Payments`, `Payouts`, `Chargebacks`, `OperationTypes` (names of the journal's operations), `JournalEntries`, `Postings` (one row per line of an entry) and `AccountBalances` (running balance per account, updated in the same transaction as the entry). The Stripe integration adds `Outbox` (what Stripe must do for a payout, saved with its entry), `StripeEventIssues` (events the ledger refused, or that waited too long for what they refer to) and `StripeEventCursors` (how far reconciliation has replayed each account's events); they have no foreign keys and are left out of the diagram below.
 
 Rows are joined by the database's own `bigint` ids. The id a merchant, payment, payout or chargeback has outside (the processor's, which callers and retries send) is kept apart in a unique `ExternalId`, at most 64 characters; the use cases take and find rows by it. The numeric ids come from HiLo sequences, so EF Core assigns one on `Add` and the journal entry saved with the row can name it; `JournalEntries.Sequence` stays an identity column, as it records posting order.
 
@@ -113,7 +116,7 @@ erDiagram
     Postings }o..|| AccountBalances : "sum into"
     OperationTypes ||--o{ JournalEntries : "names"
     Payments |o--o{ JournalEntries : "capture, settle, chargeback"
-    Payouts |o--o{ JournalEntries : "payout, paid, failed"
+    Payouts |o--o{ JournalEntries : "payout, paid, failed, returned"
     Chargebacks |o--o{ JournalEntries : "opened, won"
 
     Merchants {

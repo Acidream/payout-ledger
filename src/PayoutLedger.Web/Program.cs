@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using PayoutLedger.Application;
 using PayoutLedger.Infrastructure;
 using PayoutLedger.Stripe;
@@ -32,22 +33,30 @@ app.MapPost("/stripe/webhooks", (HttpRequest request, StripeWebhook webhook, Can
 app.MapPost("/stripe/connect-webhooks", (HttpRequest request, StripeWebhook webhook, CancellationToken ct) =>
     ReceiveAsync(request, webhook, options.ConnectWebhookSecret, ct));
 
-app.MapGet("/merchants", async (PaymentsService payments, CancellationToken ct) =>
-    await Task.WhenAll((await payments.GetMerchantsAsync(ct)).Select(async m => new
+// The webhooks above are open to anyone, as Stripe must reach them: their signature is the check.
+// The rest shows balances and moves money, and this sample has no sign-in: it answers this machine only.
+// Behind a reverse proxy every request comes from the proxy, so a real host needs authentication here.
+var local = app.MapGroup("").AddEndpointFilter(async (context, next) =>
+    context.HttpContext.Connection.RemoteIpAddress is { } address && IPAddress.IsLoopback(address)
+        ? await next(context)
+        : Results.StatusCode(StatusCodes.Status403Forbidden));
+
+local.MapGet("/merchants", async (PaymentsService payments, CancellationToken ct) =>
+    (await payments.GetMerchantBalancesAsync(ct)).Select(b => new
     {
-        id = m.ExternalId.Value,
-        m.PayoutsEnabled,
-        pending = await payments.GetPendingBalanceAsync(m.ExternalId.Value, ct),
-        available = await payments.GetAvailableBalanceAsync(m.ExternalId.Value, ct),
-    })));
+        id = b.Merchant.ExternalId.Value,
+        b.Merchant.PayoutsEnabled,
+        pending = b.Pending,
+        available = b.Available,
+    }));
 
 // The manual payout: the daily job does the same for every merchant.
-app.MapPost("/merchants/{merchantId}/payouts", async (string merchantId, PaymentsService payments, CancellationToken ct) =>
+local.MapPost("/merchants/{merchantId}/payouts", async (string merchantId, PaymentsService payments, CancellationToken ct) =>
     await payments.CreatePayoutAsync($"po_manual_{Guid.NewGuid():N}", merchantId, ct) is { } payout
         ? Results.Created($"/payouts/{payout.ExternalId}", new { id = payout.ExternalId.Value, payout.Amount, status = payout.Status.ToString() })
         : Results.Ok(new { message = "Nothing to pay out: payouts disabled, or the balance is below the minimum." }));
 
-app.MapPost("/reconcile", async (StripeReconciler reconciler, CancellationToken ct) =>
+local.MapPost("/reconcile", async (StripeReconciler reconciler, CancellationToken ct) =>
 {
     var report = await reconciler.RunAsync(ct);
     return Results.Ok(new { report.IsClean, report.Actions, report.Differences });
@@ -108,9 +117,8 @@ internal static class Commands
                 return report.IsClean ? 0 : 1;
 
             case ["merchants"]:
-                foreach (var m in await payments.GetMerchantsAsync())
-                    Console.WriteLine($"{m.ExternalId}  payouts {(m.PayoutsEnabled ? "on " : "off")}  " +
-                        $"pending {await payments.GetPendingBalanceAsync(m.ExternalId.Value):0.00}  available {await payments.GetAvailableBalanceAsync(m.ExternalId.Value):0.00}");
+                foreach (var (m, pending, available) in await payments.GetMerchantBalancesAsync())
+                    Console.WriteLine($"{m.ExternalId}  payouts {(m.PayoutsEnabled ? "on " : "off")}  pending {pending:0.00}  available {available:0.00}");
                 return 0;
 
             default:

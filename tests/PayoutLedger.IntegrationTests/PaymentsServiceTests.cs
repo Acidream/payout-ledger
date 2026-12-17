@@ -337,13 +337,55 @@ public class PaymentsServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Payout_failing_after_it_was_paid_is_refused()
+    public async Task Payout_returned_after_it_was_paid_goes_back_to_the_merchant()
     {
         await Sale("p1", 100m);
         await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
         await _ledger.Run(s => s.ConfirmPayoutAsync("po1"));
+        var cash = await LedgerBalance(Accounts.Cash);
 
-        await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.ReportPayoutFailedAsync("po1")));
+        await _ledger.Run(s => s.ReportPayoutFailedAsync("po1")); // the bank sent it back days later
+        Assert.Equal(0m, await Available()); // not yet: the processor still holds it
+        Assert.Single(await Outbox(), o => o.Kind == PayoutInstructionKind.Return);
+        await _ledger.Run(s => s.FailPayoutAsync("po1"));
+        await _ledger.Run(s => s.FailPayoutAsync("po1")); // retry
+
+        Assert.Equal(96.80m, await Available());
+        Assert.Equal(cash + 96.80m, await LedgerBalance(Accounts.Cash));
+        Assert.Equal(0m, await LedgerBalance(Accounts.PayoutsInTransit));
+        Assert.Single(await _ledger.Run(s => s.GetJournalAsync()), e => e.OperationType == OperationType.PayoutReturned);
+        Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
+    }
+
+    [Fact]
+    public async Task Merchant_balances_are_read_for_every_merchant()
+    {
+        await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: false));
+        await Sale("p1", 100m);
+        await _ledger.Run(s => s.RecordCaptureAsync("p2", "m2", 50m));
+
+        var balances = await _ledger.Run(s => s.GetMerchantBalancesAsync());
+
+        Assert.Equal(
+            [(M, 0m, 96.80m), ("m2", 48.25m, 0m)],
+            balances.Select(b => (b.Merchant.ExternalId.Value, b.Pending, b.Available)));
+    }
+
+    [Fact]
+    public async Task Payout_run_goes_on_past_a_merchant_whose_payout_fails()
+    {
+        var day = new DateOnly(2026, 12, 18);
+        var m1 = await _ledger.Run(s => s.GetMerchantAsync(M));
+        var m2 = await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: true));
+        await _ledger.Run(async s => { await s.RecordCaptureAsync("p1", "m2", 100m); await s.SettleAsync("p1"); });
+        // m1's payout id for the day is taken by a payout to m2, so the run's payout to m1 is refused.
+        await _ledger.Run(s => s.CreatePayoutAsync($"po_{m1.Id}_{day:yyyyMMdd}", "m2"));
+        await _ledger.Run(async s => { await s.RecordCaptureAsync("p2", "m2", 50m); await s.SettleAsync("p2"); });
+
+        var error = await Assert.ThrowsAsync<AggregateException>(() => _ledger.Run(s => s.PayOutAllMerchantsAsync(day)));
+
+        Assert.Contains($"Payout to {M} failed", Assert.Single(error.InnerExceptions).Message);
+        Assert.Equal(48.25m, (await _ledger.Run(s => s.GetPayoutAsync($"po_{m2.Id}_{day:yyyyMMdd}"))).Amount);
     }
 
     private Task<List<OutboxInstruction>> Outbox() =>

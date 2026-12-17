@@ -5,7 +5,7 @@ namespace PayoutLedger.Stripe;
 /// <summary>Stripe refused a request for good (a 4xx other than a conflict or rate limit): trying again will not help.</summary>
 public sealed class StripeRefusedException(string message, Exception? inner = null) : Exception(message, inner);
 
-/// <param name="Amount">In the smallest currency unit.</param>
+/// <param name="Amount">What was captured, in the smallest currency unit.</param>
 /// <param name="ProcessorFee">Stripe's fee on the charge, in <paramref name="FeeCurrency"/>'s smallest unit.</param>
 /// <param name="AvailableOn">When Stripe makes the money available in the platform's balance.</param>
 public sealed record ChargeFacts(long Amount, string Currency, long ProcessorFee, string FeeCurrency, DateTimeOffset AvailableOn);

@@ -32,6 +32,13 @@ public sealed class StripeOptions
     /// </summary>
     public TimeSpan FirstReplayWindow { get; set; } = TimeSpan.FromDays(1);
 
+    /// <summary>
+    /// How long replay waits for an event that refers to something not known yet (a dispute before its
+    /// payment, say). Younger, it stops the account's replay there, to run it in order next time. Older,
+    /// it is kept as an issue and the replay goes on past it, so one event can never hold up the rest.
+    /// </summary>
+    public TimeSpan ParkWaitingEventsAfter { get; set; } = TimeSpan.FromHours(1);
+
     /// <summary>A payout in transit longer than this is looked up at Stripe by reconciliation.</summary>
     public TimeSpan StuckPayoutAge { get; set; } = TimeSpan.FromDays(3);
 

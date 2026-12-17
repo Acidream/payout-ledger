@@ -70,12 +70,19 @@ public sealed class StripeEventHandler(PaymentsService payments, IStripeGateway 
             }
 
             case EventTypes.PayoutPaid:
+            {
                 if (LedgerPayoutId(stripeEvent) is not { } paid)
+                    return false;
+                // Stripe does not send events in order, and a failure is its last word on a payout: a
+                // payout.paid that arrives after the payout was returned is old news.
+                if ((await payments.GetPayoutAsync(paid, cancellationToken)).Status == Domain.Payments.PayoutStatus.Failed)
                     return false;
                 await payments.ConfirmPayoutAsync(paid, cancellationToken);
                 return true;
+            }
 
             case EventTypes.PayoutFailed:
+                // Also after payout.paid: a bank can send the money back days after Stripe called it paid.
                 if (LedgerPayoutId(stripeEvent) is not { } failed)
                     return false;
                 await payments.ReportPayoutFailedAsync(failed, cancellationToken);

@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using PayoutLedger.Application;
 using PayoutLedger.Domain;
+using PayoutLedger.Domain.Payments;
 using PayoutLedger.Infrastructure.Persistence;
 
 namespace PayoutLedger.Stripe;
@@ -49,7 +50,8 @@ public sealed class PayoutInstructionRunner(
         }
         catch (Exception ex) when (ex is StripeRefusedException or DomainException)
         {
-            // Only a Return gets here: Stripe would not take back a transfer, or the ledger refused the failure.
+            // A Return: Stripe would not take back the transfer, or the ledger refused the failure. The
+            // payout stays as it is in the ledger, and reconciliation reports it until a person looks.
             logger.LogError("Payout instruction {Kind} {PayoutId} failed for good: {Error}", instruction.Kind, instruction.PayoutId, ex.Message);
             instruction.Fail(ex.Message, clock.GetUtcNow());
         }
@@ -66,7 +68,26 @@ public sealed class PayoutInstructionRunner(
     /// </summary>
     private async Task SendAsync(OutboxInstruction instruction, CancellationToken cancellationToken)
     {
-        var amount = StripeAmounts.ToMinorUnits(instruction.Amount);
+        // The ledger may have failed the payout already, e.g. when this runner stopped after failing it
+        // and before saving this row: its money is back in the merchant's balance, so sending it now
+        // would pay it twice.
+        if (await PayoutStatusAsync(instruction.PayoutId, cancellationToken) is not PayoutStatus.InTransit and var status)
+        {
+            instruction.Fail($"Not sent: the payout is {status} in the ledger.", clock.GetUtcNow());
+            return;
+        }
+
+        long amount;
+        try
+        {
+            amount = StripeAmounts.ToMinorUnits(instruction.Amount);
+        }
+        catch (DomainException ex)
+        {
+            await FailInLedgerAsync(instruction, ex.Message, cancellationToken); // nothing was sent
+            return;
+        }
+
         if (await stripe.FindTransferAsync(instruction.PayoutId, cancellationToken) is null)
         {
             try
@@ -89,7 +110,20 @@ public sealed class PayoutInstructionRunner(
             catch (StripeRefusedException ex)
             {
                 // The money reached the merchant's Stripe balance but cannot leave it: take it back first.
-                await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
+                try
+                {
+                    await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
+                }
+                catch (StripeRefusedException reversal)
+                {
+                    // The money stays on the merchant's Stripe balance. Failing the payout in the ledger
+                    // would return it to their available balance and the next run would send it again,
+                    // so the payout stays in transit and reconciliation reports it.
+                    var error = $"Payout refused: {ex.Message}; taking the transfer back refused too: {reversal.Message}";
+                    logger.LogError("Payout {PayoutId} is stuck on the merchant's Stripe balance: {Error}", instruction.PayoutId, error);
+                    instruction.Fail(error, clock.GetUtcNow());
+                    return;
+                }
                 await FailInLedgerAsync(instruction, $"Payout refused: {ex.Message}", cancellationToken);
                 return;
             }
@@ -118,5 +152,11 @@ public sealed class PayoutInstructionRunner(
     {
         await using var scope = scopes.CreateAsyncScope();
         await scope.ServiceProvider.GetRequiredService<PaymentsService>().FailPayoutAsync(payoutId, cancellationToken);
+    }
+
+    private async Task<PayoutStatus> PayoutStatusAsync(string payoutId, CancellationToken cancellationToken)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        return (await scope.ServiceProvider.GetRequiredService<PaymentsService>().GetPayoutAsync(payoutId, cancellationToken)).Status;
     }
 }

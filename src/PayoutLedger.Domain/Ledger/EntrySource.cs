@@ -10,6 +10,7 @@ public enum OperationType
     PayoutFailed = 5,
     ChargebackOpened = 6,
     ChargebackWon = 7,
+    PayoutReturned = 8,
 }
 
 /// <summary>The rows an entry can name.</summary>
@@ -43,7 +44,7 @@ public sealed record EntrySource
     public static SourceRows RowsNamedBy(OperationType operation) => operation switch
     {
         OperationType.Capture or OperationType.Settle => SourceRows.Payment,
-        OperationType.Payout or OperationType.PayoutPaid or OperationType.PayoutFailed => SourceRows.Payout,
+        OperationType.Payout or OperationType.PayoutPaid or OperationType.PayoutFailed or OperationType.PayoutReturned => SourceRows.Payout,
         OperationType.ChargebackOpened or OperationType.ChargebackWon => SourceRows.Payment | SourceRows.Chargeback,
         _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
     };
@@ -61,6 +62,7 @@ public sealed record EntrySource
     public static EntrySource Payout(long payoutId) => new(OperationType.Payout, payoutId: payoutId);
     public static EntrySource PayoutPaid(long payoutId) => new(OperationType.PayoutPaid, payoutId: payoutId);
     public static EntrySource PayoutFailed(long payoutId) => new(OperationType.PayoutFailed, payoutId: payoutId);
+    public static EntrySource PayoutReturned(long payoutId) => new(OperationType.PayoutReturned, payoutId: payoutId);
 
     public static EntrySource ChargebackOpened(long chargebackId, long paymentId) =>
         new(OperationType.ChargebackOpened, paymentId: paymentId, chargebackId: chargebackId);

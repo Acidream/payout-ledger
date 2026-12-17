@@ -9,7 +9,7 @@ namespace PayoutLedger.Stripe;
 /// for up to 3 days, so the answer says whether a retry could help:
 /// <list type="bullet">
 /// <item>400: the signature does not match: not from Stripe.</item>
-/// <item>200: handled, ignored, or refused by a rule (kept as an issue, as a retry never succeeds).</item>
+/// <item>200: handled, ignored, or refused by a rule or by Stripe (kept as an issue, as a retry never succeeds).</item>
 /// <item>500: it refers to something not known yet, e.g. a dispute before its payment: Stripe retries later.</item>
 /// </list>
 /// </summary>

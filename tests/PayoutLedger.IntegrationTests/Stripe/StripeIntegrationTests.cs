@@ -177,6 +177,21 @@ public class StripeIntegrationTests : IAsyncLifetime
         Assert.Empty(await Issues());
     }
 
+    [Fact]
+    public async Task Event_whose_request_Stripe_refuses_is_kept_as_an_issue_and_does_not_stop_reconciliation()
+    {
+        _stripe.Accounts.Remove(M); // say the platform may no longer read the account
+
+        Assert.Equal(200, await Deliver(StripeEvents.AccountUpdated(M)));
+        Assert.Contains("Stripe refused", Assert.Single(await Issues()).Reason);
+
+        _stripe.Events.Add((M, StripeEvents.Parse(StripeEvents.AccountUpdated(M)))); // and replayed
+        var report = await Reconcile();
+
+        Assert.Equal(2, (await Issues()).Count);
+        Assert.Contains(report.Actions, a => a.StartsWith("compared cash"));
+    }
+
     // Payouts through the outbox
 
     [Fact]
@@ -261,6 +276,82 @@ public class StripeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Payout_the_bank_returns_after_Stripe_said_paid_goes_back_to_the_merchant()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await RunOutbox();
+
+        Assert.Equal(200, await Deliver(StripeEvents.ConnectedPayout("payout.paid", M, "po1")));
+        Assert.Equal(200, await Deliver(StripeEvents.ConnectedPayout("payout.failed", M, "po1"))); // days later
+        await RunOutbox();
+
+        Assert.Equal(_stripe.Transfers["po1"].Amount, _stripe.Transfers["po1"].AmountReversed);
+        Assert.Equal(PayoutStatus.Failed, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        Assert.Equal(98.25m, await LedgerBalance(Accounts.Cash));
+        Assert.Empty(await Issues());
+        var report = await Reconcile();
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Fact]
+    public async Task Payout_events_out_of_order_still_end_with_the_payout_returned()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await RunOutbox();
+        var paid = StripeEvents.ConnectedPayout("payout.paid", M, "po1");
+
+        Assert.Equal(200, await Deliver(StripeEvents.ConnectedPayout("payout.failed", M, "po1")));
+        Assert.Equal(200, await Deliver(paid)); // sent first, delivered last
+        await RunOutbox();
+        Assert.Equal(200, await Deliver(paid)); // delivered again once the payout is returned: old news
+
+        Assert.Equal(PayoutStatus.Failed, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        Assert.Equal(98.25m, await LedgerBalance(Accounts.Cash));
+        Assert.Empty(await Issues());
+        Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
+    }
+
+    [Fact]
+    public async Task Payout_the_ledger_failed_already_is_not_sent()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await _ledger.Run(s => s.FailPayoutAsync("po1")); // as if the runner stopped after failing it, before saving its row
+
+        await RunOutbox();
+
+        Assert.Equal(0, _stripe.TransferCalls);
+        var instruction = Assert.Single(await Outbox());
+        Assert.Equal(OutboxStatus.Failed, instruction.Status);
+        Assert.Contains("Failed in the ledger", instruction.LastError);
+    }
+
+    [Fact]
+    public async Task Payout_refused_whose_transfer_cannot_be_taken_back_stays_in_transit_and_is_reported()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.FailConnectedPayouts = new StripeRefusedException("The bank account is closed.");
+        _stripe.FailReversals = new StripeRefusedException("The account's balance is too low.");
+
+        await RunOutbox();
+
+        var instruction = Assert.Single(await Outbox());
+        Assert.Equal(OutboxStatus.Failed, instruction.Status);
+        Assert.Contains("taking the transfer back refused too", instruction.LastError);
+        Assert.Equal(PayoutStatus.InTransit, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status); // not paid out again
+        Assert.Equal(0m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+
+        var report = await Reconcile();
+        Assert.Contains(report.Differences, d => d.Contains("transferred to acct_m1 but not paid out"));
+        Assert.DoesNotContain(report.Differences, d => d.StartsWith("Stripe's balance")); // the cash is explained
+    }
+
+    [Fact]
     public async Task Transfer_made_before_Stripe_forgot_its_key_is_not_made_again()
     {
         await StripeSale("pi_1", 10000, fee: 175);
@@ -316,6 +407,58 @@ public class StripeIntegrationTests : IAsyncLifetime
         Assert.True(again.IsClean, again.ToString());
         Assert.NotNull(await _ledger.RunDb(db => db.StripeEventCursors.SingleAsync(c => c.Account == StripeReconciler.PlatformAccount)
             .ContinueWith(t => t.Result.ReadUpTo)));
+    }
+
+    [Fact]
+    public async Task Replay_keeps_an_event_that_waits_too_long_as_an_issue_and_goes_on()
+    {
+        _stripe.Events.Add((null, StripeEvents.Parse(StripeEvents.Dispute(
+            "charge.dispute.funds_withdrawn", "dp_1", "pi_late", 10000, "needs_response", (-10000, 2000)))));
+        _stripe.Charges["pi_missed"] = new ChargeFacts(10000, "eur", 175, "eur", DateTimeOffset.UtcNow);
+        _stripe.Events.Add((null, StripeEvents.Parse(StripeEvents.PaymentSucceeded("pi_missed", M, 10000))));
+        _stripe.Balance = new BalanceFacts(0, 9825);
+
+        var report = await Reconcile();
+
+        Assert.Equal(100m, (await _ledger.Run(s => s.GetPaymentAsync("pi_missed"))).Gross); // the event after it ran
+        Assert.StartsWith("Waits", Assert.Single(await Issues()).Reason);
+        Assert.Contains(report.Differences, d => d.Contains("(charge.dispute.funds_withdrawn) still waits"));
+
+        // Its payment arrives: the next run posts the dispute.
+        await StripeSale("pi_late", 10000, fee: 175);
+        _stripe.Balance = _stripe.Balance with { Available = _stripe.Balance.Available - 12000 }; // amount and Stripe's fee
+        report = await Reconcile();
+
+        Assert.NotNull(Assert.Single(await Issues()).ResolvedAt);
+        Assert.Equal(100m, (await _ledger.Run(s => s.GetChargebackAsync("dp_1"))).Amount);
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Fact]
+    public async Task Reconciliation_goes_on_when_one_account_cannot_be_read()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        _stripe.FailEventListing[M] = new HttpRequestException("Connection reset.");
+
+        var report = await Reconcile();
+
+        Assert.Contains($"Replay of {M} failed: Connection reset.", report.Differences);
+        Assert.Contains(report.Actions, a => a.StartsWith("compared cash"));
+        Assert.Single(report.Differences);
+    }
+
+    [Fact]
+    public async Task Cash_compare_counts_a_transfer_whose_payout_is_still_being_retried()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.FailConnectedPayouts = new HttpRequestException("Connection reset."); // the transfer went through
+        await RunOutbox();
+        Assert.Equal(OutboxStatus.Pending, Assert.Single(await Outbox()).Status);
+
+        var report = await Reconcile();
+
+        Assert.DoesNotContain(report.Differences, d => d.StartsWith("Stripe's balance"));
     }
 
     [Fact]

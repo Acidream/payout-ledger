@@ -6,6 +6,9 @@ namespace PayoutLedger.Application;
 
 public sealed class NotFoundException(string message) : Exception(message);
 
+/// <summary>A merchant and what the platform owes them; negative when the merchant owes the platform.</summary>
+public sealed record MerchantBalances(Merchant Merchant, decimal Pending, decimal Available);
+
 /// <summary>
 /// The use cases. Each one runs in a single transaction and is safe to call again with the same
 /// id, because webhooks and jobs get retried; called again with the same id but other data, it is
@@ -128,26 +131,39 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
 
     /// <summary>
     /// The daily payout run: pays out every merchant the processor lets receive money. A payout's id
-    /// is the merchant and the day, so running it again the same day pays no one twice.
+    /// is the merchant and the day, so running it again the same day pays no one twice. A merchant
+    /// whose payout fails does not hold up the others: their errors are thrown together at the end.
     /// </summary>
     public async Task<IReadOnlyList<Payout>> PayOutAllMerchantsAsync(DateOnly day, CancellationToken cancellationToken = default)
     {
         var payouts = new List<Payout>();
+        var errors = new List<Exception>();
         foreach (var merchant in await store.ListMerchantsAsync(cancellationToken))
         {
-            if (merchant.PayoutsEnabled
-                && await CreatePayoutAsync($"po_{merchant.Id}_{day:yyyyMMdd}", merchant.ExternalId.Value, cancellationToken) is { } payout)
-                payouts.Add(payout);
+            if (!merchant.PayoutsEnabled)
+                continue;
+            try
+            {
+                if (await CreatePayoutAsync($"po_{merchant.Id}_{day:yyyyMMdd}", merchant.ExternalId.Value, cancellationToken) is { } payout)
+                    payouts.Add(payout);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add(new InvalidOperationException($"Payout to {merchant.ExternalId} failed: {ex.Message}", ex));
+            }
         }
-        return payouts;
+        return errors.Count == 0
+            ? payouts
+            : throw new AggregateException($"{errors.Count} of the day's payouts failed; {payouts.Count} were made.", errors);
     }
 
     public Task ConfirmPayoutAsync(string payoutId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPayoutAsync, payoutId, ct), payout => payout.MarkPaid(), cancellationToken);
 
     /// <summary>
-    /// The payout did not reach the merchant's bank. The money is still with the processor on the
-    /// merchant's side, so this only leaves an instruction to take it back; once that is done,
+    /// The payout did not reach the merchant's bank, even if it was confirmed as paid before: a bank
+    /// can send money back days later. The money is back with the processor on the merchant's side,
+    /// so this only leaves an instruction to take it back; once that is done,
     /// <see cref="FailPayoutAsync"/> returns it to the merchant's available balance.
     /// </summary>
     public Task ReportPayoutFailedAsync(string payoutId, CancellationToken cancellationToken = default) =>
@@ -156,13 +172,14 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
             var payout = await RequireAsync(store.FindPayoutAsync, payoutId, ct);
             var merchant = await store.FindMerchantByIdAsync(payout.MerchantId, ct)
                 ?? throw new NotFoundException($"Unknown merchant #{payout.MerchantId}.");
-            if (payout.Status == PayoutStatus.Paid)
-                throw new DomainException($"Payout {payoutId} was already confirmed as paid.");
             await outbox.EnqueueAsync(new PayoutInstruction(PayoutInstructionKind.Return, payoutId, merchant.ExternalId.Value, payout.Amount), ct);
             return payout;
         }, cancellationToken);
 
-    /// <summary>The payout's money is back with the platform: it returns to the merchant's available balance.</summary>
+    /// <summary>
+    /// The payout's money is back with the platform: it returns to the merchant's available balance,
+    /// from payouts in transit, or from cash if the payout was confirmed as paid before.
+    /// </summary>
     public Task FailPayoutAsync(string payoutId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPayoutAsync, payoutId, ct), payout => payout.MarkFailed(), cancellationToken);
 
@@ -217,6 +234,17 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
 
     public Task<IReadOnlyList<Merchant>> GetMerchantsAsync(CancellationToken cancellationToken = default) =>
         store.ListMerchantsAsync(cancellationToken);
+
+    /// <summary>Every merchant with their balances, read one after another. Not locked: for showing only.</summary>
+    public async Task<IReadOnlyList<MerchantBalances>> GetMerchantBalancesAsync(CancellationToken cancellationToken = default)
+    {
+        var balances = new List<MerchantBalances>();
+        foreach (var merchant in await store.ListMerchantsAsync(cancellationToken))
+            balances.Add(new MerchantBalances(merchant,
+                await ReadOwedToMerchantAsync(Accounts.MerchantPending(merchant.Id), cancellationToken),
+                await ReadOwedToMerchantAsync(Accounts.MerchantAvailable(merchant.Id), cancellationToken)));
+        return balances;
+    }
 
     /// <summary>What the platform owes the merchant now; negative when the merchant owes the platform.</summary>
     public async Task<decimal> GetAvailableBalanceAsync(string merchantId, CancellationToken cancellationToken = default) =>

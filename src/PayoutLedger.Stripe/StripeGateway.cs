@@ -18,7 +18,8 @@ internal sealed class StripeGateway(StripeClient client) : IStripeGateway
             ?? throw new NotFoundException($"PaymentIntent {paymentIntentId} has no charge yet.");
         var transaction = charge.BalanceTransaction
             ?? throw new NotFoundException($"Charge {charge.Id} has no balance transaction yet.");
-        return new ChargeFacts(charge.Amount, charge.Currency, transaction.Fee, transaction.Currency, Utc(transaction.AvailableOn));
+        // What was captured, not what was authorized: a partial capture takes less than the charge's amount.
+        return new ChargeFacts(charge.AmountCaptured, charge.Currency, transaction.Fee, transaction.Currency, Utc(transaction.AvailableOn));
     });
 
     public Task<AccountFacts> GetAccountAsync(string accountId, CancellationToken cancellationToken) => Call(async () =>

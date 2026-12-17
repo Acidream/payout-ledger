@@ -56,14 +56,28 @@ public sealed class Payout : ExternallyIdentified
     ]) : null;
 
     /// <summary>
-    /// The money did not reach the merchant and is back with the platform: Dr payouts in transit,
-    /// Cr merchant available. Returns null if already failed (a retry).
+    /// The money did not reach the merchant and is back with the platform. Returns null if already
+    /// failed (a retry). In transit: Dr payouts in transit, Cr merchant available. Already paid (the
+    /// bank sent it back after confirming it, which processors report days later): the paid entry
+    /// stands and a return is posted, Dr cash, Cr merchant available.
     /// </summary>
-    public EntryToPost? MarkFailed() => MoveTo(PayoutStatus.Failed) ? new(EntrySource.PayoutFailed(Id), $"Payout {ExternalId} failed, funds returned",
-    [
-        Posting.Debit(Accounts.PayoutsInTransit, Amount),
-        Posting.Credit(Accounts.MerchantAvailable(MerchantId), Amount),
-    ]) : null;
+    public EntryToPost? MarkFailed()
+    {
+        if (Status == PayoutStatus.Paid)
+        {
+            Status = PayoutStatus.Failed;
+            return new(EntrySource.PayoutReturned(Id), $"Payout {ExternalId} returned after it was paid",
+            [
+                Posting.Debit(Accounts.Cash, Amount),
+                Posting.Credit(Accounts.MerchantAvailable(MerchantId), Amount),
+            ]);
+        }
+        return MoveTo(PayoutStatus.Failed) ? new(EntrySource.PayoutFailed(Id), $"Payout {ExternalId} failed, funds returned",
+        [
+            Posting.Debit(Accounts.PayoutsInTransit, Amount),
+            Posting.Credit(Accounts.MerchantAvailable(MerchantId), Amount),
+        ]) : null;
+    }
 
     private bool MoveTo(PayoutStatus target)
     {

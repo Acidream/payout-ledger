@@ -141,6 +141,23 @@ public class PaymentsTests
     }
 
     [Fact]
+    public void Payout_returned_after_it_was_paid_takes_the_money_back_into_cash()
+    {
+        var payout = CreatePayout(50m)!;
+        payout.MarkPaid();
+
+        var returned = payout.MarkFailed()!;
+
+        Assert.Equal(OperationType.PayoutReturned, returned.Source.OperationType);
+        Assert.Equal(
+            [(Accounts.Cash, 50m), (Accounts.MerchantAvailable(M1.Id), -50m)],
+            returned.Postings.Select(p => (p.Account, p.Amount)));
+        Assert.Equal(PayoutStatus.Failed, payout.Status);
+        Assert.Null(payout.MarkFailed()); // retry
+        Assert.Throws<DomainException>(() => payout.MarkPaid());
+    }
+
+    [Fact]
     public void Chargebacks_cannot_exceed_the_payment()
     {
         var payment = Capture(100m);
