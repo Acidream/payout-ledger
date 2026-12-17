@@ -20,14 +20,19 @@ public static class Accounts
     /// <summary>Processing and chargeback fees the platform keeps.</summary>
     public static readonly Account FeeRevenue = new("platform:fee_revenue");
 
+    /// <summary>Fees the payment processor charges the platform: an expense, so normally positive.</summary>
+    public static readonly Account ProcessorFees = new("platform:processor_fees");
+
+    // A merchant's accounts are named by their Merchant.Id, the store's own id.
+
     /// <summary>Captured but not yet settled: owed to the merchant, not payable yet.</summary>
-    public static Account MerchantPending(MerchantId merchant) => new($"merchant:{merchant}:pending");
+    public static Account MerchantPending(long merchantId) => new($"merchant:{merchantId}:pending");
 
     /// <summary>
     /// Settled and payable. Owed to the merchant, so normally negative in ledger terms.
     /// Chargebacks can push it past zero: the merchant then owes the platform.
     /// </summary>
-    public static Account MerchantAvailable(MerchantId merchant) => new($"merchant:{merchant}:available");
+    public static Account MerchantAvailable(long merchantId) => new($"merchant:{merchantId}:available");
 
     /// <summary>
     /// What the platform owes the merchant on one of their accounts, given its ledger balance:

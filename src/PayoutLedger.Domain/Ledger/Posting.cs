@@ -15,4 +15,7 @@ public sealed class Posting
 
     public static Posting Debit(Account account, decimal amount) => new(account, amount);
     public static Posting Credit(Account account, decimal amount) => new(account, -amount);
+
+    /// <summary>The postings that move money, leaving out zero ones (e.g. a fee that was not charged).</summary>
+    public static Posting[] NonZero(params Posting[] postings) => postings.Where(p => p.Amount != 0).ToArray();
 }

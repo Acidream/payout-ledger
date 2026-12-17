@@ -1,6 +1,12 @@
 # Stripe integration
 
-Status: agreed design, not built yet. Agreed on 2026-12-17.
+Status: built on 2026-12-17. Agreed the same day. Covered by fast tests against a fake Stripe; the run against real Stripe test mode (`STRIPE_TEST_SECRET_KEY`) has not been run yet.
+
+Where the build differs from this design:
+- Test payments use `pm_card_bypassPending` rather than `pm_card_visa`, so the money is available at once and a test run can settle and pay out without waiting for Stripe's schedule. Another test card can be passed instead (e.g. `pm_card_createDispute`).
+- Reconciliation reads a new account's events from a configurable window (`FirstReplayWindow`, 1 day), not all 30 days Stripe keeps, so a reused test account's old events are not replayed.
+- The payout job starts hourly; payout ids name the merchant and the day, so each merchant is still paid at most once a day.
+- Payout ids made by hand (endpoint or command) are `po_manual_…`.
 
 This connects the payout ledger to Stripe so that real (test-mode) payments, disputes and payouts drive it. Stripe moves the money. The ledger stays the platform's book of record: it decides when merchants are paid and how much, and it is reconciled against Stripe.
 

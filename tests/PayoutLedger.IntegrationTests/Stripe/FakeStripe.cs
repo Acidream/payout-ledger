@@ -1,0 +1,93 @@
+using PayoutLedger.Application;
+using PayoutLedger.Stripe;
+using Stripe;
+
+namespace PayoutLedger.IntegrationTests.Stripe;
+
+/// <summary>
+/// Stripe in memory: what the integration asked it to do, and what it answers. Tests set its
+/// answers (charges, accounts, events, balance) and make calls fail on purpose.
+/// </summary>
+internal sealed class FakeStripe : IStripeGateway
+{
+    public Dictionary<string, ChargeFacts> Charges { get; } = [];
+    public Dictionary<string, AccountFacts> Accounts { get; } = [];
+
+    /// <summary>Events Stripe has, by account (null: the platform), for reconciliation's replay.</summary>
+    public List<(string? Account, Event Event)> Events { get; } = [];
+
+    public BalanceFacts Balance { get; set; } = new(0, 0);
+
+    /// <summary>Transfers by ledger payout id.</summary>
+    public Dictionary<string, TransferFacts> Transfers { get; } = [];
+
+    /// <summary>Payouts on connected accounts by ledger payout id.</summary>
+    public Dictionary<string, (string Account, ConnectedPayoutFacts Payout)> ConnectedPayouts { get; } = [];
+
+    public int TransferCalls { get; private set; }
+
+    /// <summary>Set to make the next calls of that kind fail.</summary>
+    public Exception? FailTransfers { get; set; }
+    public Exception? FailConnectedPayouts { get; set; }
+
+    public Task<ChargeFacts> GetPaymentChargeAsync(string paymentIntentId, CancellationToken cancellationToken) =>
+        Charges.TryGetValue(paymentIntentId, out var charge)
+            ? Task.FromResult(charge)
+            : throw new NotFoundException($"PaymentIntent {paymentIntentId} has no charge yet.");
+
+    public Task<AccountFacts> GetAccountAsync(string accountId, CancellationToken cancellationToken) =>
+        Task.FromResult(Accounts[accountId]);
+
+    public Task<IReadOnlyList<Event>> ListEventsAsync(string? account, DateTimeOffset createdAfter, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<Event>>(Events
+            .Where(e => e.Account == account && e.Event.Created > createdAfter.UtcDateTime)
+            .Select(e => e.Event)
+            .OrderBy(e => e.Created)
+            .ToList());
+
+    public Task<BalanceFacts> GetPlatformBalanceAsync(string currency, CancellationToken cancellationToken) => Task.FromResult(Balance);
+
+    public Task<TransferFacts?> FindTransferAsync(string payoutId, CancellationToken cancellationToken) =>
+        Task.FromResult(Transfers.GetValueOrDefault(payoutId));
+
+    public Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, CancellationToken cancellationToken) =>
+        Task.FromResult(ConnectedPayouts.TryGetValue(payoutId, out var payout) && payout.Account == account ? payout.Payout : null);
+
+    public Task SendTransferAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken)
+    {
+        TransferCalls++;
+        if (FailTransfers is { } error)
+            throw error;
+        Transfers.TryAdd(payoutId, new TransferFacts($"tr_{payoutId}", amount, 0)); // idempotent, like Stripe's key
+        Balance = Balance with { Available = Balance.Available - amount };
+        return Task.CompletedTask;
+    }
+
+    public Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken)
+    {
+        if (FailConnectedPayouts is { } error)
+            throw error;
+        ConnectedPayouts.TryAdd(payoutId, (account, new ConnectedPayoutFacts($"po_stripe_{payoutId}", "pending")));
+        return Task.CompletedTask;
+    }
+
+    public Task ReverseTransferAsync(string payoutId, CancellationToken cancellationToken)
+    {
+        if (Transfers.TryGetValue(payoutId, out var transfer) && transfer.AmountReversed < transfer.Amount)
+        {
+            Transfers[payoutId] = transfer with { AmountReversed = transfer.Amount };
+            Balance = Balance with { Available = Balance.Available + transfer.Amount - transfer.AmountReversed };
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<string> CreateTestMerchantAsync(string country, string currency, CancellationToken cancellationToken)
+    {
+        var id = $"acct_test{Accounts.Count + 1}";
+        Accounts[id] = new AccountFacts(id, PayoutsEnabled: false);
+        return Task.FromResult(id);
+    }
+
+    public Task<string> CreateTestPaymentAsync(string account, long amount, string currency, string paymentMethod, CancellationToken cancellationToken) =>
+        Task.FromResult($"pi_test_{Guid.NewGuid():N}");
+}

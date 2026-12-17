@@ -51,6 +51,12 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
             1205 // chosen as deadlock victim
             or 2601 or 2627; // duplicate key in a unique index / primary key
 
+    public Task<Merchant?> FindMerchantAsync(ExternalId externalId, CancellationToken cancellationToken) =>
+        db.Merchants.SingleOrDefaultAsync(m => m.ExternalId == externalId, cancellationToken);
+
+    public Task<Merchant?> FindMerchantByIdAsync(long id, CancellationToken cancellationToken) =>
+        db.Merchants.FindAsync([id], cancellationToken).AsTask();
+
     public Task<Payment?> FindPaymentAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Payments.SingleOrDefaultAsync(p => p.ExternalId == externalId, cancellationToken);
 
@@ -96,10 +102,27 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
             .Select(b => (decimal?)b.Balance)
             .SingleOrDefaultAsync(cancellationToken) ?? 0m;
 
+    public void Add(Merchant merchant) => db.Merchants.Add(merchant);
     public void Add(Payment payment) => db.Payments.Add(payment);
     public void Add(Payout payout) => db.Payouts.Add(payout);
     public void Add(Chargeback chargeback) => db.Chargebacks.Add(chargeback);
     public void Add(JournalEntry entry) => db.JournalEntries.Add(entry);
+
+    public async Task<IReadOnlyList<Merchant>> ListMerchantsAsync(CancellationToken cancellationToken) =>
+        await db.Merchants.AsNoTracking().OrderBy(m => m.Id).ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ExternalId>> ListPaymentsDueToSettleAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+        await db.Payments.AsNoTracking()
+            .Where(p => !p.Settled && p.SettlesOn <= now)
+            .OrderBy(p => p.SettlesOn)
+            .Select(p => p.ExternalId)
+            .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<Payout>> ListPayoutsInTransitAsync(DateTimeOffset createdBefore, CancellationToken cancellationToken) =>
+        await db.Payouts.AsNoTracking()
+            .Where(p => p.Status == PayoutStatus.InTransit && p.CreatedAt < createdBefore)
+            .OrderBy(p => p.CreatedAt)
+            .ToListAsync(cancellationToken);
 
     public async Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken) =>
         await db.JournalEntries.AsNoTracking().OrderBy(e => e.Sequence).ToListAsync(cancellationToken);

@@ -16,6 +16,7 @@ public static class DependencyInjection
     {
         services.AddDbContext<PaymentsDbContext>(options => options.UseSqlServer(connectionString));
         services.AddScoped<IPaymentsStore, EfPaymentsStore>();
+        services.AddScoped<IPayoutInstructions, EfPayoutInstructions>();
         return services;
     }
 

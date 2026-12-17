@@ -30,11 +30,13 @@ public interface IPaymentsStore
     Task<T> InTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken);
 
     // Found by the id they have outside this system, which is what callers know.
+    Task<Merchant?> FindMerchantAsync(ExternalId externalId, CancellationToken cancellationToken);
     Task<Payment?> FindPaymentAsync(ExternalId externalId, CancellationToken cancellationToken);
     Task<Payout?> FindPayoutAsync(ExternalId externalId, CancellationToken cancellationToken);
     Task<Chargeback?> FindChargebackAsync(ExternalId externalId, CancellationToken cancellationToken);
 
-    /// <summary>By the database's own id, as another row refers to it.</summary>
+    // By the database's own id, as another row refers to it.
+    Task<Merchant?> FindMerchantByIdAsync(long id, CancellationToken cancellationToken);
     Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken);
     /// <summary>The entry already posted for this operation on this row, if any.</summary>
     Task<JournalEntry?> FindEntryAsync(EntrySource source, CancellationToken cancellationToken);
@@ -54,10 +56,19 @@ public interface IPaymentsStore
     Task<decimal> ReadBalanceAsync(Account account, CancellationToken cancellationToken);
 
     // Each Add assigns the row's database id at once, so an entry can name it before anything is saved.
+    void Add(Merchant merchant);
     void Add(Payment payment);
     void Add(Payout payout);
     void Add(Chargeback chargeback);
     void Add(JournalEntry entry);
+
+    Task<IReadOnlyList<Merchant>> ListMerchantsAsync(CancellationToken cancellationToken);
+
+    /// <summary>Payments not settled yet whose money the processor has made available by <paramref name="now"/>.</summary>
+    Task<IReadOnlyList<ExternalId>> ListPaymentsDueToSettleAsync(DateTimeOffset now, CancellationToken cancellationToken);
+
+    /// <summary>Payouts still in transit that were created before <paramref name="createdBefore"/>.</summary>
+    Task<IReadOnlyList<Payout>> ListPayoutsInTransitAsync(DateTimeOffset createdBefore, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken);
     Task<IReadOnlyList<AccountBalance>> ListBalancesAsync(CancellationToken cancellationToken);

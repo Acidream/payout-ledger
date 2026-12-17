@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <UserSecretsId>payout-ledger-stripe-sample</UserSecretsId>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PayoutLedger.Application\PayoutLedger.Application.csproj" />
+    <ProjectReference Include="..\PayoutLedger.Infrastructure\PayoutLedger.Infrastructure.csproj" />
+    <ProjectReference Include="..\PayoutLedger.Stripe\PayoutLedger.Stripe.csproj" />
+  </ItemGroup>
+</Project>

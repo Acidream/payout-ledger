@@ -17,14 +17,57 @@ public sealed class NotFoundException(string message) : Exception(message);
 /// Payments, payouts and chargebacks are checked at save instead: if two use cases change the same
 /// one at once (confirm and fail of one payout, two chargebacks on one payment), the loser runs
 /// again, sees the winner's change, and its domain rule then refuses it or finds nothing left to do.
+///
+/// Errors: <see cref="NotFoundException"/> means something referred to is not known (yet), so a
+/// retry later may succeed; <see cref="DomainException"/> means a rule refuses it, so it never will.
 /// </summary>
-public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, TimeProvider clock)
+public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions outbox, FeeSchedule fees, TimeProvider clock)
 {
-    public Task<Payment> RecordCaptureAsync(
-        string paymentId, string merchantId, decimal gross, CancellationToken cancellationToken = default) =>
+    // Merchants
+
+    /// <summary>
+    /// Adds a merchant, known by their payment processor account. Called again with the same id, it
+    /// returns the merchant as they are: <paramref name="payoutsEnabled"/> is only the first value.
+    /// </summary>
+    public Task<Merchant> RegisterMerchantAsync(
+        string merchantId, bool payoutsEnabled, CancellationToken cancellationToken = default) =>
         store.InTransactionAsync(async ct =>
         {
-            var (id, merchant) = (new ExternalId(paymentId), new MerchantId(merchantId));
+            var id = new ExternalId(merchantId);
+            if (await store.FindMerchantAsync(id, ct) is { } existing)
+                return existing;
+
+            var merchant = Merchant.Register(id, payoutsEnabled);
+            store.Add(merchant);
+            return merchant;
+        }, cancellationToken);
+
+    /// <summary>Whether the processor lets the merchant receive money now.</summary>
+    public Task<Merchant> SetPayoutsEnabledAsync(
+        string merchantId, bool enabled, CancellationToken cancellationToken = default) =>
+        store.InTransactionAsync(async ct =>
+        {
+            var merchant = await RequireAsync(store.FindMerchantAsync, merchantId, ct);
+            merchant.SetPayoutsEnabled(enabled);
+            return merchant;
+        }, cancellationToken);
+
+    // Payments
+
+    /// <summary>
+    /// A sale for the merchant. <paramref name="processorFee"/> is what the payment processor keeps
+    /// of it, and <paramref name="settlesOn"/> when it makes the rest available (see
+    /// <see cref="SettleDuePaymentsAsync"/>). The merchant must be registered: a sale for an unknown
+    /// one is refused, since every merchant is registered before they can sell.
+    /// </summary>
+    public Task<Payment> RecordCaptureAsync(
+        string paymentId, string merchantId, decimal gross, decimal processorFee = 0, DateTimeOffset? settlesOn = null,
+        CancellationToken cancellationToken = default) =>
+        store.InTransactionAsync(async ct =>
+        {
+            var id = new ExternalId(paymentId);
+            var merchant = await store.FindMerchantAsync(new ExternalId(merchantId), ct)
+                ?? throw new DomainException($"Payment {paymentId} is for an unknown merchant {merchantId}.");
             if (await store.FindPaymentAsync(id, ct) is { } existing)
             {
                 if (!existing.IsSameCapture(merchant, gross))
@@ -32,7 +75,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
                 return existing;
             }
 
-            var payment = Payment.Capture(id, merchant, gross, fees);
+            var payment = Payment.Capture(id, merchant, gross, fees, processorFee, settlesOn);
             store.Add(payment);
             await PostAsync(payment.CapturedEntry(), ct);
             return payment;
@@ -41,15 +84,28 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
     public Task SettleAsync(string paymentId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPaymentAsync, paymentId, ct), payment => payment.Settle(), cancellationToken);
 
+    /// <summary>Settles every payment whose money the processor has made available by now. Returns how many.</summary>
+    public async Task<int> SettleDuePaymentsAsync(CancellationToken cancellationToken = default)
+    {
+        var due = await store.ListPaymentsDueToSettleAsync(clock.GetUtcNow(), cancellationToken);
+        foreach (var paymentId in due)
+            await SettleAsync(paymentId.Value, cancellationToken);
+        return due.Count;
+    }
+
+    // Payouts
+
     /// <summary>
-    /// Pays out the merchant's whole available balance. Returns null when it is below the
-    /// minimum, e.g. negative after a chargeback.
+    /// Pays out the merchant's whole available balance: posts it to payouts in transit and leaves
+    /// the processor an instruction to send it. Returns null when the processor does not let the
+    /// merchant receive money now, or the balance is below the minimum, e.g. negative after a chargeback.
     /// </summary>
     public Task<Payout?> CreatePayoutAsync(
         string payoutId, string merchantId, CancellationToken cancellationToken = default) =>
         store.InTransactionAsync(async ct =>
         {
-            var (id, merchant) = (new ExternalId(payoutId), new MerchantId(merchantId));
+            var id = new ExternalId(payoutId);
+            var merchant = await RequireAsync(store.FindMerchantAsync, merchantId, ct);
             if (await store.FindPayoutAsync(id, ct) is { } existing)
             {
                 if (!existing.IsFor(merchant))
@@ -60,23 +116,62 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
             // Locked until this unit commits: a second payout for the merchant waits here and then
             // sees the balance this one leaves, so the same money cannot be paid out twice. Locked
             // before PostAsync locks the rest, which keeps code order: merchant:… sorts before platform:….
-            var available = await store.LockBalanceAsync(Accounts.MerchantAvailable(merchant), ct);
-            if (Payout.Create(id, merchant, available, fees) is not { } payout)
+            var available = await store.LockBalanceAsync(Accounts.MerchantAvailable(merchant.Id), ct);
+            if (Payout.Create(id, merchant, available, fees, clock.GetUtcNow()) is not { } payout)
                 return null;
 
             store.Add(payout);
             await PostAsync(payout.CreatedEntry(), ct);
+            await outbox.EnqueueAsync(new PayoutInstruction(PayoutInstructionKind.Send, payoutId, merchantId, payout.Amount), ct);
             return payout;
         }, cancellationToken);
+
+    /// <summary>
+    /// The daily payout run: pays out every merchant the processor lets receive money. A payout's id
+    /// is the merchant and the day, so running it again the same day pays no one twice.
+    /// </summary>
+    public async Task<IReadOnlyList<Payout>> PayOutAllMerchantsAsync(DateOnly day, CancellationToken cancellationToken = default)
+    {
+        var payouts = new List<Payout>();
+        foreach (var merchant in await store.ListMerchantsAsync(cancellationToken))
+        {
+            if (merchant.PayoutsEnabled
+                && await CreatePayoutAsync($"po_{merchant.Id}_{day:yyyyMMdd}", merchant.ExternalId.Value, cancellationToken) is { } payout)
+                payouts.Add(payout);
+        }
+        return payouts;
+    }
 
     public Task ConfirmPayoutAsync(string payoutId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPayoutAsync, payoutId, ct), payout => payout.MarkPaid(), cancellationToken);
 
+    /// <summary>
+    /// The payout did not reach the merchant's bank. The money is still with the processor on the
+    /// merchant's side, so this only leaves an instruction to take it back; once that is done,
+    /// <see cref="FailPayoutAsync"/> returns it to the merchant's available balance.
+    /// </summary>
+    public Task ReportPayoutFailedAsync(string payoutId, CancellationToken cancellationToken = default) =>
+        store.InTransactionAsync(async ct =>
+        {
+            var payout = await RequireAsync(store.FindPayoutAsync, payoutId, ct);
+            var merchant = await store.FindMerchantByIdAsync(payout.MerchantId, ct)
+                ?? throw new NotFoundException($"Unknown merchant #{payout.MerchantId}.");
+            if (payout.Status == PayoutStatus.Paid)
+                throw new DomainException($"Payout {payoutId} was already confirmed as paid.");
+            await outbox.EnqueueAsync(new PayoutInstruction(PayoutInstructionKind.Return, payoutId, merchant.ExternalId.Value, payout.Amount), ct);
+            return payout;
+        }, cancellationToken);
+
+    /// <summary>The payout's money is back with the platform: it returns to the merchant's available balance.</summary>
     public Task FailPayoutAsync(string payoutId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPayoutAsync, payoutId, ct), payout => payout.MarkFailed(), cancellationToken);
 
+    // Chargebacks
+
+    /// <param name="processorFee">What the payment processor charged the platform for the dispute.</param>
     public Task<Chargeback> OpenChargebackAsync(
-        string chargebackId, string paymentId, decimal amount, CancellationToken cancellationToken = default) =>
+        string chargebackId, string paymentId, decimal amount, decimal processorFee = 0,
+        CancellationToken cancellationToken = default) =>
         store.InTransactionAsync(async ct =>
         {
             var id = new ExternalId(chargebackId);
@@ -88,13 +183,15 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
                 return existing;
             }
 
-            var chargeback = Chargeback.Open(id, payment, amount, fees);
+            var chargeback = Chargeback.Open(id, payment, amount, fees, processorFee);
             store.Add(chargeback);
             await PostAsync(chargeback.OpenedEntry(payment), ct);
             return chargeback;
         }, cancellationToken);
 
-    public Task WinChargebackAsync(string chargebackId, CancellationToken cancellationToken = default) =>
+    /// <param name="processorFeeReturned">The part of its dispute fee the payment processor gave back.</param>
+    public Task WinChargebackAsync(
+        string chargebackId, decimal processorFeeReturned = 0, CancellationToken cancellationToken = default) =>
         ChangeAsync(async ct =>
             {
                 var chargeback = await RequireAsync(store.FindChargebackAsync, chargebackId, ct);
@@ -102,7 +199,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
                     ?? throw new NotFoundException($"Unknown payment #{chargeback.PaymentId}.");
                 return (Chargeback: chargeback, Payment: payment);
             },
-            disputed => disputed.Chargeback.Win(disputed.Payment), cancellationToken);
+            disputed => disputed.Chargeback.Win(disputed.Payment, processorFeeReturned), cancellationToken);
 
     /// <summary>Lost: the money was already taken when it opened, so nothing is posted.</summary>
     public Task LoseChargebackAsync(string chargebackId, CancellationToken cancellationToken = default) =>
@@ -115,12 +212,22 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
 
     // Reads
 
-    /// <summary>What the platform owes the merchant now; negative when the merchant owes the platform.</summary>
-    public Task<decimal> GetAvailableBalanceAsync(string merchantId, CancellationToken cancellationToken = default) =>
-        ReadOwedToMerchantAsync(Accounts.MerchantAvailable(new MerchantId(merchantId)), cancellationToken);
+    public Task<Merchant> GetMerchantAsync(string merchantId, CancellationToken cancellationToken = default) =>
+        RequireAsync(store.FindMerchantAsync, merchantId, cancellationToken);
 
-    public Task<decimal> GetPendingBalanceAsync(string merchantId, CancellationToken cancellationToken = default) =>
-        ReadOwedToMerchantAsync(Accounts.MerchantPending(new MerchantId(merchantId)), cancellationToken);
+    public Task<IReadOnlyList<Merchant>> GetMerchantsAsync(CancellationToken cancellationToken = default) =>
+        store.ListMerchantsAsync(cancellationToken);
+
+    /// <summary>What the platform owes the merchant now; negative when the merchant owes the platform.</summary>
+    public async Task<decimal> GetAvailableBalanceAsync(string merchantId, CancellationToken cancellationToken = default) =>
+        await ReadOwedToMerchantAsync(Accounts.MerchantAvailable((await GetMerchantAsync(merchantId, cancellationToken)).Id), cancellationToken);
+
+    public async Task<decimal> GetPendingBalanceAsync(string merchantId, CancellationToken cancellationToken = default) =>
+        await ReadOwedToMerchantAsync(Accounts.MerchantPending((await GetMerchantAsync(merchantId, cancellationToken)).Id), cancellationToken);
+
+    /// <summary>Debits minus credits of any account, zero if it has none. Not locked: for showing and comparing only.</summary>
+    public Task<decimal> GetLedgerBalanceAsync(Account account, CancellationToken cancellationToken = default) =>
+        store.ReadBalanceAsync(account, cancellationToken);
 
     public Task<Payment> GetPaymentAsync(string id, CancellationToken cancellationToken = default) =>
         RequireAsync(store.FindPaymentAsync, id, cancellationToken);
@@ -130,6 +237,10 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
 
     public Task<Chargeback> GetChargebackAsync(string id, CancellationToken cancellationToken = default) =>
         RequireAsync(store.FindChargebackAsync, id, cancellationToken);
+
+    /// <summary>Payouts still in transit that were created before <paramref name="createdBefore"/>.</summary>
+    public Task<IReadOnlyList<Payout>> GetPayoutsInTransitAsync(DateTimeOffset createdBefore, CancellationToken cancellationToken = default) =>
+        store.ListPayoutsInTransitAsync(createdBefore, cancellationToken);
 
     public Task<IReadOnlyList<JournalEntry>> GetJournalAsync(CancellationToken cancellationToken = default) =>
         store.ListEntriesAsync(cancellationToken);
@@ -179,7 +290,7 @@ public sealed class PaymentsService(IPaymentsStore store, FeeSchedule fees, Time
             (await store.LockBalanceAsync(posting.Account, ct)).Apply(posting);
     }
 
-    /// <summary>Finds a payment, payout or chargeback by the id callers know it by, or throws <see cref="NotFoundException"/>.</summary>
+    /// <summary>Finds a merchant, payment, payout or chargeback by the id callers know it by, or throws <see cref="NotFoundException"/>.</summary>
     private static async Task<T> RequireAsync<T>(
         Func<ExternalId, CancellationToken, Task<T?>> find, string id, CancellationToken ct) where T : ExternallyIdentified =>
         await find(new ExternalId(id), ct) ?? throw new NotFoundException($"Unknown {typeof(T).Name.ToLowerInvariant()} {id}.");

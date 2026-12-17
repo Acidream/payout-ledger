@@ -15,7 +15,11 @@ public class ConcurrencyTests : IAsyncLifetime
     private readonly SqlServerLedger _ledger =
         new(services => SlowReads.Decorate(services, TimeSpan.FromMilliseconds(30)));
 
-    public Task InitializeAsync() => _ledger.InitializeAsync();
+    public async Task InitializeAsync()
+    {
+        await _ledger.InitializeAsync();
+        await _ledger.Run(s => s.RegisterMerchantAsync(M, payoutsEnabled: true));
+    }
     public Task DisposeAsync() => _ledger.DisposeAsync();
 
     private Task Sale(string id, decimal amount) => _ledger.Run(async s =>

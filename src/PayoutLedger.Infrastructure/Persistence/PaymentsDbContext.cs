@@ -9,17 +9,20 @@ namespace PayoutLedger.Infrastructure.Persistence;
 
 public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> options) : DbContext(options)
 {
+    public DbSet<Merchant> Merchants => Set<Merchant>();
     public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<Payout> Payouts => Set<Payout>();
     public DbSet<Chargeback> Chargebacks => Set<Chargeback>();
     public DbSet<JournalEntry> JournalEntries => Set<JournalEntry>();
     public DbSet<AccountBalance> AccountBalances => Set<AccountBalance>();
+    public DbSet<OutboxInstruction> OutboxInstructions => Set<OutboxInstruction>();
+    public DbSet<StripeEventIssue> StripeEventIssues => Set<StripeEventIssue>();
+    public DbSet<StripeEventCursor> StripeEventCursors => Set<StripeEventCursor>();
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         configurationBuilder.Properties<Account>().HaveConversion<AccountConverter>().HaveMaxLength(200);
         configurationBuilder.Properties<ExternalId>().HaveConversion<ExternalIdConverter>().HaveMaxLength(ExternalId.MaxLength);
-        configurationBuilder.Properties<MerchantId>().HaveConversion<MerchantIdConverter>().HaveMaxLength(MerchantId.MaxLength);
         // Money is exact: the domain refuses amounts with more places than the column keeps.
         configurationBuilder.Properties<decimal>().HavePrecision(19, Money.Places);
     }
@@ -34,26 +37,37 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<Merchant>(merchant =>
+        {
+            HasIds(merchant, "MerchantIds");
+            merchant.Property<byte[]>(VersionColumn).IsRowVersion();
+        });
+
         modelBuilder.Entity<Payment>(payment =>
         {
             HasIds(payment, "PaymentIds");
             payment.Ignore(p => p.Net);
             payment.Property<byte[]>(VersionColumn).IsRowVersion();
+            payment.HasOne<Merchant>().WithMany().HasForeignKey(p => p.MerchantId).OnDelete(DeleteBehavior.NoAction);
+            payment.HasIndex(p => new { p.Settled, p.SettlesOn }); // the settle job's query
         });
 
         modelBuilder.Entity<Payout>(payout =>
         {
             HasIds(payout, "PayoutIds");
-            payout.Property(p => p.Status).HasConversion<string>();
+            payout.Property(p => p.Status).HasConversion<string>().HasMaxLength(20);
             payout.Property<byte[]>(VersionColumn).IsRowVersion();
+            payout.HasOne<Merchant>().WithMany().HasForeignKey(p => p.MerchantId).OnDelete(DeleteBehavior.NoAction);
+            payout.HasIndex(p => new { p.Status, p.CreatedAt }); // reconciliation's stuck payouts
         });
 
         modelBuilder.Entity<Chargeback>(chargeback =>
         {
             HasIds(chargeback, "ChargebackIds");
-            chargeback.Property(c => c.Status).HasConversion<string>();
+            chargeback.Property(c => c.Status).HasConversion<string>().HasMaxLength(20);
             chargeback.Property<byte[]>(VersionColumn).IsRowVersion();
             chargeback.HasOne<Payment>().WithMany().HasForeignKey(c => c.PaymentId);
+            chargeback.HasOne<Merchant>().WithMany().HasForeignKey(c => c.MerchantId).OnDelete(DeleteBehavior.NoAction);
         });
 
         modelBuilder.Entity<JournalEntry>(entry =>
@@ -106,6 +120,31 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
         {
             balance.HasKey(b => b.Account);
         });
+
+        modelBuilder.Entity<OutboxInstruction>(outbox =>
+        {
+            outbox.ToTable("Outbox");
+            outbox.Property(o => o.Kind).HasConversion<string>().HasMaxLength(20);
+            outbox.Property(o => o.Status).HasConversion<string>().HasMaxLength(20);
+            outbox.Property(o => o.PayoutId).HasMaxLength(ExternalId.MaxLength);
+            outbox.Property(o => o.MerchantId).HasMaxLength(ExternalId.MaxLength);
+            outbox.HasIndex(o => new { o.Kind, o.PayoutId }).IsUnique();
+            outbox.HasIndex(o => new { o.Status, o.NextAttemptAt }); // the worker's query
+        });
+
+        modelBuilder.Entity<StripeEventIssue>(issue =>
+        {
+            issue.Property(i => i.EventId).HasMaxLength(255);
+            issue.HasIndex(i => i.EventId).IsUnique();
+            issue.Property(i => i.Type).HasMaxLength(100);
+            issue.Property(i => i.Account).HasMaxLength(ExternalId.MaxLength);
+        });
+
+        modelBuilder.Entity<StripeEventCursor>(cursor =>
+        {
+            cursor.HasKey(c => c.Account);
+            cursor.Property(c => c.Account).HasMaxLength(ExternalId.MaxLength);
+        });
     }
 
     /// <summary>
@@ -134,5 +173,5 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
 
     private sealed class AccountConverter() : ValueConverter<Account, string>(a => a.Code, code => new Account(code));
     private sealed class ExternalIdConverter() : ValueConverter<ExternalId, string>(id => id.Value, value => new ExternalId(value));
-    private sealed class MerchantIdConverter() : ValueConverter<MerchantId, string>(id => id.Value, value => new MerchantId(value));
+
 }

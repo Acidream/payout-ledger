@@ -2,17 +2,22 @@ using Microsoft.Data.SqlClient;
 using PayoutLedger.Application;
 using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
+using Microsoft.EntityFrameworkCore;
 using PayoutLedger.Domain.Payments;
+using PayoutLedger.Infrastructure.Persistence;
 
 namespace PayoutLedger.IntegrationTests;
 
 public class PaymentsServiceTests : IAsyncLifetime
 {
     private const string M = "m1";
-    private static readonly MerchantId Merchant = new(M);
     private readonly SqlServerLedger _ledger = new();
 
-    public Task InitializeAsync() => _ledger.InitializeAsync();
+    public async Task InitializeAsync()
+    {
+        await _ledger.InitializeAsync();
+        await _ledger.Run(s => s.RegisterMerchantAsync(M, payoutsEnabled: true));
+    }
     public Task DisposeAsync() => _ledger.DisposeAsync();
 
     private Task<decimal> Available() => _ledger.Run(s => s.GetAvailableBalanceAsync(M));
@@ -40,11 +45,12 @@ public class PaymentsServiceTests : IAsyncLifetime
     public async Task Journal_reads_back_with_postings_in_order()
     {
         var payment = await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m));
+        var merchant = await _ledger.Run(s => s.GetMerchantAsync(M));
 
         var entry = Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
         Assert.Equal((OperationType.Capture, (long?)payment.Id), (entry.OperationType, entry.PaymentId));
         Assert.Equal(
-            [(Accounts.Cash, 100m), (Accounts.MerchantPending(Merchant), -96.80m), (Accounts.FeeRevenue, -3.20m)],
+            [(Accounts.Cash, 100m), (Accounts.MerchantPending(merchant.Id), -96.80m), (Accounts.FeeRevenue, -3.20m)],
             entry.Postings.OrderBy(p => p.Line).Select(p => (p.Account, p.Amount)));
     }
 
@@ -124,6 +130,7 @@ public class PaymentsServiceTests : IAsyncLifetime
     [Fact]
     public async Task Payout_retried_for_another_merchant_is_refused()
     {
+        await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: true));
         await Sale("p1", 100m);
         await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
 
@@ -233,6 +240,114 @@ public class PaymentsServiceTests : IAsyncLifetime
         Assert.Equal(ChargebackStatus.Lost, (await _ledger.Run(s => s.GetChargebackAsync("cb1"))).Status);
         await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.WinChargebackAsync("cb1")));
     }
+
+    [Fact]
+    public async Task Sale_for_an_unknown_merchant_is_refused()
+    {
+        var error = await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.RecordCaptureAsync("p1", "acct_unknown", 100m)));
+
+        Assert.Contains("unknown merchant", error.Message);
+    }
+
+    [Fact]
+    public async Task Merchant_registered_again_is_returned_as_it_is()
+    {
+        var first = await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: false));
+        var again = await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: true));
+
+        Assert.Equal((first.Id, false), (again.Id, again.PayoutsEnabled));
+    }
+
+    [Fact]
+    public async Task Processor_fee_is_an_expense_and_cash_is_what_the_processor_holds()
+    {
+        await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m, processorFee: 1.75m));
+        await _ledger.Run(s => s.OpenChargebackAsync("cb1", "p1", 100m, processorFee: 20m));
+        await _ledger.Run(s => s.WinChargebackAsync("cb1", processorFeeReturned: 20m));
+
+        Assert.Equal(1.75m, await LedgerBalance(Accounts.ProcessorFees));
+        Assert.Equal(98.25m, await LedgerBalance(Accounts.Cash));
+        Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
+    }
+
+    [Fact]
+    public async Task Settle_job_settles_payments_whose_money_is_available()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _ledger.Run(s => s.RecordCaptureAsync("due", M, 100m, settlesOn: now.AddMinutes(-1)));
+        await _ledger.Run(s => s.RecordCaptureAsync("later", M, 100m, settlesOn: now.AddDays(2)));
+        await _ledger.Run(s => s.RecordCaptureAsync("unknown", M, 100m));
+
+        Assert.Equal(1, await _ledger.Run(s => s.SettleDuePaymentsAsync()));
+        Assert.Equal(0, await _ledger.Run(s => s.SettleDuePaymentsAsync())); // nothing left
+
+        Assert.True((await _ledger.Run(s => s.GetPaymentAsync("due"))).Settled);
+        Assert.False((await _ledger.Run(s => s.GetPaymentAsync("later"))).Settled);
+        Assert.Equal(96.80m, await Available());
+    }
+
+    [Fact]
+    public async Task Payout_leaves_one_instruction_to_send_it()
+    {
+        await Sale("p1", 100m);
+
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M)); // retry
+
+        var sent = Assert.Single(await Outbox());
+        Assert.Equal((PayoutInstructionKind.Send, "po1", M, 96.80m, OutboxStatus.Pending),
+            (sent.Kind, sent.PayoutId, sent.MerchantId, sent.Amount, sent.Status));
+    }
+
+    [Fact]
+    public async Task Daily_payout_run_pays_enabled_merchants_once_a_day()
+    {
+        await _ledger.Run(s => s.RegisterMerchantAsync("restricted", payoutsEnabled: false));
+        await Sale("p1", 100m);
+        await _ledger.Run(async s =>
+        {
+            await s.RecordCaptureAsync("p2", "restricted", 100m);
+            await s.SettleAsync("p2");
+        });
+        var today = new DateOnly(2026, 12, 17);
+
+        var payouts = await _ledger.Run(s => s.PayOutAllMerchantsAsync(today));
+        await _ledger.Run(s => s.PayOutAllMerchantsAsync(today)); // run again the same day
+
+        var payout = Assert.Single(payouts);
+        Assert.EndsWith("_20261217", payout.ExternalId.Value);
+        Assert.Single(await Outbox());
+        Assert.Equal(0m, await Available());
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync("restricted")));
+    }
+
+    [Fact]
+    public async Task Failed_payout_is_returned_only_after_the_money_is_taken_back()
+    {
+        await Sale("p1", 100m);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+
+        await _ledger.Run(s => s.ReportPayoutFailedAsync("po1"));
+        await _ledger.Run(s => s.ReportPayoutFailedAsync("po1")); // the event again
+
+        Assert.Equal(0m, await Available()); // not yet: the processor still holds it
+        Assert.Single(await Outbox(), o => o.Kind == PayoutInstructionKind.Return);
+        await _ledger.Run(s => s.FailPayoutAsync("po1")); // what the worker calls once it is back
+        Assert.Equal(96.80m, await Available());
+    }
+
+    [Fact]
+    public async Task Payout_failing_after_it_was_paid_is_refused()
+    {
+        await Sale("p1", 100m);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await _ledger.Run(s => s.ConfirmPayoutAsync("po1"));
+
+        await Assert.ThrowsAsync<DomainException>(() => _ledger.Run(s => s.ReportPayoutFailedAsync("po1")));
+    }
+
+    private Task<List<OutboxInstruction>> Outbox() =>
+        _ledger.RunDb(db => db.OutboxInstructions.AsNoTracking().OrderBy(o => o.Id).ToListAsync());
 
     [Fact]
     public async Task Ledger_stays_in_balance_through_every_flow()

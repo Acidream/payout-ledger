@@ -3,6 +3,8 @@
     <Project Path="src/PayoutLedger.Domain/PayoutLedger.Domain.csproj" />
     <Project Path="src/PayoutLedger.Application/PayoutLedger.Application.csproj" />
     <Project Path="src/PayoutLedger.Infrastructure/PayoutLedger.Infrastructure.csproj" />
+    <Project Path="src/PayoutLedger.Stripe/PayoutLedger.Stripe.csproj" />
+    <Project Path="src/PayoutLedger.Web/PayoutLedger.Web.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/PayoutLedger.Demo/PayoutLedger.Demo.csproj" />

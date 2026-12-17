@@ -8,31 +8,38 @@ public sealed class Payout : ExternallyIdentified
 {
     private Payout() { } // for loading from the store
 
-    private Payout(ExternalId externalId, MerchantId merchantId, decimal amount) : base(externalId) =>
-        (MerchantId, Amount) = (merchantId, amount);
+    private Payout(ExternalId externalId, long merchantId, decimal amount, DateTimeOffset createdAt) : base(externalId) =>
+        (MerchantId, Amount, CreatedAt) = (merchantId, amount, createdAt);
 
-    public MerchantId MerchantId { get; private set; }
+    /// <summary>The <see cref="ExternallyIdentified.Id"/> of the merchant paid.</summary>
+    public long MerchantId { get; private set; }
+
     public decimal Amount { get; private set; }
+    public DateTimeOffset CreatedAt { get; private set; }
     public PayoutStatus Status { get; private set; } = PayoutStatus.InTransit;
 
     /// <summary>
-    /// Pays out the whole available balance, or returns null when it is below the minimum,
-    /// including when chargebacks made it zero or negative: that debt is carried forward and later
-    /// sales pay it back before the merchant is paid again.
+    /// Pays out the whole available balance. Returns null when the processor does not let the
+    /// merchant receive money now, or when the balance is below the minimum, including when
+    /// chargebacks made it zero or negative: that debt is carried forward and later sales pay it
+    /// back before the merchant is paid again.
     /// </summary>
     /// <param name="available">The merchant's available balance, locked so no other unit pays it out too.</param>
-    public static Payout? Create(ExternalId externalId, MerchantId merchantId, AccountBalance available, FeeSchedule fees)
+    public static Payout? Create(
+        ExternalId externalId, Merchant merchant, AccountBalance available, FeeSchedule fees, DateTimeOffset now)
     {
-        if (available.Account != Accounts.MerchantAvailable(merchantId))
-            throw new DomainException($"A payout to {merchantId} is paid from their available balance, not {available.Account}.");
+        if (available.Account != Accounts.MerchantAvailable(merchant.Id))
+            throw new DomainException($"A payout to {merchant.ExternalId} is paid from their available balance, not {available.Account}.");
+        if (!merchant.PayoutsEnabled)
+            return null;
         var owed = Accounts.OwedToMerchant(available.Balance);
-        return owed < fees.MinimumPayout ? null : new Payout(externalId, merchantId, owed);
+        return owed < fees.MinimumPayout ? null : new Payout(externalId, merchant.Id, owed, now);
     }
 
-    public bool IsFor(MerchantId merchantId) => MerchantId == merchantId;
+    public bool IsFor(Merchant merchant) => MerchantId == merchant.Id;
 
     /// <summary>Dr merchant available, Cr payouts in transit.</summary>
-    public EntryToPost CreatedEntry() => new(EntrySource.Payout(Id), $"Payout {ExternalId} to {MerchantId}",
+    public EntryToPost CreatedEntry() => new(EntrySource.Payout(Id), $"Payout {ExternalId}",
     [
         Posting.Debit(Accounts.MerchantAvailable(MerchantId), Amount),
         Posting.Credit(Accounts.PayoutsInTransit, Amount),
@@ -49,8 +56,8 @@ public sealed class Payout : ExternallyIdentified
     ]) : null;
 
     /// <summary>
-    /// The bank returned the transfer: Dr payouts in transit, Cr merchant available, so the money
-    /// goes back. Returns null if already failed (a retry).
+    /// The money did not reach the merchant and is back with the platform: Dr payouts in transit,
+    /// Cr merchant available. Returns null if already failed (a retry).
     /// </summary>
     public EntryToPost? MarkFailed() => MoveTo(PayoutStatus.Failed) ? new(EntrySource.PayoutFailed(Id), $"Payout {ExternalId} failed, funds returned",
     [

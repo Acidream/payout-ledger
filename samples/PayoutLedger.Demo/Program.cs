@@ -22,6 +22,9 @@ async Task Run(Func<PaymentsService, Task> step)
     await step(scope.ServiceProvider.GetRequiredService<PaymentsService>());
 }
 
+Step("0. The merchant is registered (no payment processor here: payouts are enabled at once)");
+await Run(book => book.RegisterMerchantAsync(Merchant, payoutsEnabled: true));
+
 Step("1. Two sales are captured (one webhook arrives twice)");
 await Run(async book =>
 {

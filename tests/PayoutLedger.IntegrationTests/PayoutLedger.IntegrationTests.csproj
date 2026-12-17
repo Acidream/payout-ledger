@@ -14,5 +14,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\PayoutLedger.Application\PayoutLedger.Application.csproj" />
     <ProjectReference Include="..\..\src\PayoutLedger.Infrastructure\PayoutLedger.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\PayoutLedger.Stripe\PayoutLedger.Stripe.csproj" />
   </ItemGroup>
 </Project>

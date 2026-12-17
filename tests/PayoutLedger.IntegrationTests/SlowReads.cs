@@ -32,6 +32,8 @@ internal sealed class SlowReads(IPaymentsStore inner, TimeSpan pause) : IPayment
 
     public Task<AccountBalance> LockBalanceAsync(Account account, CancellationToken cancellationToken) =>
         Slow(inner.LockBalanceAsync(account, cancellationToken), cancellationToken);
+    public Task<Merchant?> FindMerchantAsync(ExternalId id, CancellationToken cancellationToken) =>
+        Slow(inner.FindMerchantAsync(id, cancellationToken), cancellationToken);
     public Task<Payment?> FindPaymentAsync(ExternalId id, CancellationToken cancellationToken) =>
         Slow(inner.FindPaymentAsync(id, cancellationToken), cancellationToken);
     public Task<Payout?> FindPayoutAsync(ExternalId id, CancellationToken cancellationToken) =>
@@ -45,6 +47,13 @@ internal sealed class SlowReads(IPaymentsStore inner, TimeSpan pause) : IPayment
         inner.InTransactionAsync(work, cancellationToken);
     public Task<decimal> ReadBalanceAsync(Account account, CancellationToken cancellationToken) => inner.ReadBalanceAsync(account, cancellationToken);
     public Task<JournalEntry?> FindEntryAsync(EntrySource source, CancellationToken cancellationToken) => inner.FindEntryAsync(source, cancellationToken);
+    public Task<Merchant?> FindMerchantByIdAsync(long id, CancellationToken cancellationToken) => inner.FindMerchantByIdAsync(id, cancellationToken);
+    public Task<IReadOnlyList<Merchant>> ListMerchantsAsync(CancellationToken cancellationToken) => inner.ListMerchantsAsync(cancellationToken);
+    public Task<IReadOnlyList<ExternalId>> ListPaymentsDueToSettleAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+        inner.ListPaymentsDueToSettleAsync(now, cancellationToken);
+    public Task<IReadOnlyList<Payout>> ListPayoutsInTransitAsync(DateTimeOffset createdBefore, CancellationToken cancellationToken) =>
+        inner.ListPayoutsInTransitAsync(createdBefore, cancellationToken);
+    public void Add(Merchant merchant) => inner.Add(merchant);
     public void Add(Payment payment) => inner.Add(payment);
     public void Add(Payout payout) => inner.Add(payout);
     public void Add(Chargeback chargeback) => inner.Add(chargeback);

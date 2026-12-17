@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Payout ledger ER diagram</title>
-<meta name="claude:search" content="Entity-relationship diagram of a payout ledger database on SQL Server: payments, chargebacks, payouts, operation types, a double-entry journal with postings, and running account balances. Shows every column with its SQL type and key, the foreign keys from each journal entry to the row it posted for, and the one link kept only by naming convention. Reads like a database schema chart or ERD.">
+<meta name="claude:search" content="Entity-relationship diagram of a payout ledger database on SQL Server: merchants, payments, chargebacks, payouts, operation types, a double-entry journal with postings, and running account balances. Shows every column with its SQL type and key, the foreign keys from each journal entry to the row it posted for, the one link kept only by naming convention, and the Stripe integration's outbox, refused events and replay cursors. Reads like a database schema chart or ERD.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
 <style>
@@ -31,37 +31,42 @@ code{font-size:.9em;overflow-wrap:anywhere}
 <body>
 <header class="band"><div class="wrap">
 <h1>Payout ledger database</h1>
-<p class="lede">Seven tables on SQL Server, joined by the database&#39;s own numeric ids; the ids callers send are kept apart, unique, in ExternalId. Every journal entry names its operation and the payment, payout or chargeback it posted for, and a unique index lets each operation post once per row.</p>
+<p class="lede">Eight ledger tables on SQL Server, joined by the database&#39;s own numeric ids; the ids Stripe and callers send are kept apart, unique, in ExternalId. Every journal entry names its operation and the payment, payout or chargeback it posted for, and a unique index lets each operation post once per row. Three more tables keep the Stripe integration&#39;s own state.</p>
 <figure>
-<div class="scroll"><svg id="erd" viewBox="0 0 1200 700" role="img" aria-label="Payments, Chargebacks and Payouts on top; JournalEntries, Postings and AccountBalances below. Chargebacks reference Payments, Postings reference JournalEntries, and JournalEntries reference their operation type and the payment, payout or chargeback they post for, all by numeric foreign key; only Postings to AccountBalances is a naming convention."></svg></div>
-<figcaption>Solid blue lines are foreign keys in the database. Chargebacks and Postings cascade on delete; the journal&#39;s four never do, so ledger rows are never removed. The dashed red line is kept by convention, with no constraint behind it. Types are what EF Core maps from <code>PaymentsDbContext</code>; the repo has no migrations.</figcaption>
+<div class="scroll"><svg id="erd" viewBox="0 0 1200 1270" role="img" aria-label="Merchants on top; Payments, Chargebacks and Payouts below it, each referencing their merchant; then JournalEntries, Postings and AccountBalances. Chargebacks reference Payments, Postings reference JournalEntries, and JournalEntries reference their operation type and the payment, payout or chargeback they post for, all by numeric foreign key; only Postings to AccountBalances is a naming convention. At the bottom, without foreign keys: Outbox, StripeEventIssues and StripeEventCursors."></svg></div>
+<figcaption>Solid blue lines are foreign keys in the database. Chargebacks and Postings cascade on delete; the journal&#39;s four and the merchants&#39; three never do, so ledger rows are never removed. The dashed red line is kept by convention, with no constraint behind it. Types are what EF Core maps from <code>PaymentsDbContext</code>; the repo has no migrations.</figcaption>
 </figure>
 </div></header>
 
 <section class="band note"><div class="wrap">
 <h2>What the diagram does not show</h2>
 <div class="cols">
-<div><h3>Money is exact</h3><p>Every amount is <code>decimal(19,4)</code>. <code>Payment.Net</code> (gross minus fee) is computed in code and not stored.</p></div>
-<div><h3>Two ways to stop lost updates</h3><p>Payments, Payouts and Chargebacks carry a <code>rowversion</code> column the domain never sees; a stale save throws <code>DbUpdateConcurrencyException</code>. AccountBalances has none: rows are read <code>WITH (UPDLOCK, HOLDLOCK)</code> inside the transaction instead.</p></div>
+<div><h3>Money is exact</h3><p>Every amount is <code>decimal(19,4)</code>. <code>Payment.Net</code> (gross minus our fee) is computed in code and not stored. <code>Fee</code> is what the platform charges the merchant; <code>ProcessorFee</code> is what Stripe charges the platform, posted to <code>platform:processor_fees</code>.</p></div>
+<div><h3>Two ways to stop lost updates</h3><p>Merchants, Payments, Payouts and Chargebacks carry a <code>rowversion</code> column the domain never sees; a stale save throws <code>DbUpdateConcurrencyException</code>. AccountBalances has none: rows are read <code>WITH (UPDLOCK, HOLDLOCK)</code> inside the transaction instead.</p></div>
 <div><h3>A posting cannot happen twice</h3><p>The unique index <code>UX_JournalEntries_Source</code> on the operation and the three ids (NULLs count as equal) rejects a retried webhook or job at the database, not only in code. The check constraint <code>CK_JournalEntries_Source</code> makes each operation set exactly its own ids, so none can slip past the index.</p></div>
 <div><h3>Inner and outer ids</h3><p>Rows join on <code>bigint</code> ids from HiLo sequences, which EF Core assigns on add, so an entry can name a row saved in the same transaction. The processor&#39;s id lives in <code>ExternalId</code> (up to 64 characters, unique); the use cases find rows by it. The journal&#39;s <code>Sequence</code> stays an identity, as it records posting order.</p></div>
-<div><h3>There is no Merchants table</h3><p><code>MerchantId</code> is text on three tables, up to 64 characters and without <code>:</code>. A merchant's money lives in the accounts <code>merchant:{id}:pending</code> and <code>merchant:{id}:available</code>, beside <code>platform:cash</code>, <code>platform:payouts_in_transit</code> and <code>platform:fee_revenue</code>.</p></div>
+<div><h3>A merchant is a Stripe account</h3><p>A merchant&#39;s <code>ExternalId</code> is their Stripe connected account (<code>acct_…</code>); <code>PayoutsEnabled</code> follows Stripe&#39;s view of the account. Their money lives in the accounts <code>merchant:{Id}:pending</code> and <code>merchant:{Id}:available</code>, named by the numeric id, beside <code>platform:cash</code>, <code>platform:payouts_in_transit</code>, <code>platform:fee_revenue</code> and <code>platform:processor_fees</code>.</p></div>
 <div><h3>Which id an entry carries</h3><p>Capture and Settle entries set <code>PaymentId</code>; Payout, PayoutPaid and PayoutFailed set <code>PayoutId</code>; ChargebackOpened and ChargebackWon set <code>ChargebackId</code> and the payment&#39;s <code>PaymentId</code>, so one query finds every entry that moved a payment&#39;s money.</p></div>
-<div><h3>Statuses are strings</h3><p>Payout status is InTransit, Paid or Failed; chargeback status is Open, Won or Lost, both <code>nvarchar(max)</code>. The journal&#39;s operation is a number, named in the OperationTypes table.</p></div>
+<div><h3>Statuses are strings</h3><p>Payout status is InTransit, Paid or Failed; chargeback status is Open, Won or Lost; outbox status is Pending, Done, Failed or GaveUp, all <code>nvarchar(20)</code>. The journal&#39;s operation is a number, named in the OperationTypes table.</p></div>
 <div><h3>Balances are a cache of the journal</h3><p>Each AccountBalances row is the sum of the postings on its account (debits positive, credits negative), kept so a balance is one row to read.</p></div>
+<div><h3>The integration&#39;s own tables</h3><p><code>Outbox</code> holds what Stripe must do for a payout, saved with the entry that calls for it and carried out after commit; one row per kind and payout. <code>StripeEventIssues</code> keeps events the ledger refused, for a person and for reconciliation to retry. <code>StripeEventCursors</code> says how far reconciliation has replayed each account&#39;s events. They name payouts and accounts by their outside ids, with no foreign keys.</p></div>
 </div>
 </div></section>
 
 <script>
 {
 const T=[
- {n:'Payments',x:40,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['','MerchantId','nvarchar(64)'],['','Gross','decimal(19,4)'],['','Fee','decimal(19,4)'],['','Settled','bit'],['','Disputed','decimal(19,4)'],['','Version','rowversion']]},
- {n:'Chargebacks',x:450,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['FK','PaymentId','bigint'],['','MerchantId','nvarchar(64)'],['','Amount','decimal(19,4)'],['','Fee','decimal(19,4)'],['','Status','nvarchar(max)'],['','Version','rowversion']]},
- {n:'Payouts',x:860,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['','MerchantId','nvarchar(64)'],['','Amount','decimal(19,4)'],['','Status','nvarchar(max)'],['','Version','rowversion']]},
- {n:'JournalEntries',x:40,y:410,c:[['PK','Sequence','bigint identity'],['FK UQ','OperationTypeId','int'],['FK UQ','PaymentId','bigint null'],['FK UQ','PayoutId','bigint null'],['FK UQ','ChargebackId','bigint null'],['','Description','nvarchar(max)'],['','PostedAt','datetimeoffset']]},
- {n:'Postings',x:450,y:410,c:[['PK FK','JournalEntrySequence','bigint'],['PK','Line','int'],['IX','Account','nvarchar(200)'],['','Amount','decimal(19,4)']]},
- {n:'AccountBalances',x:860,y:410,c:[['PK','Account','nvarchar(200)'],['','Balance','decimal(19,4)']]},
- {n:'OperationTypes',x:450,y:600,c:[['PK','Id','int'],['UQ','Name','nvarchar(20)']]},
+ {n:'Payments',x:40,y:210,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['FK','MerchantId','bigint'],['','Gross','decimal(19,4)'],['','Fee','decimal(19,4)'],['','ProcessorFee','decimal(19,4)'],['IX','SettlesOn','datetimeoffset null'],['IX','Settled','bit'],['','Disputed','decimal(19,4)'],['','Version','rowversion']]},
+ {n:'Chargebacks',x:450,y:210,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['FK','PaymentId','bigint'],['FK','MerchantId','bigint'],['','Amount','decimal(19,4)'],['','Fee','decimal(19,4)'],['','ProcessorFee','decimal(19,4)'],['','ProcessorFeeReturned','decimal(19,4)'],['','Status','nvarchar(20)'],['','Version','rowversion']]},
+ {n:'Payouts',x:860,y:210,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['FK','MerchantId','bigint'],['','Amount','decimal(19,4)'],['IX','CreatedAt','datetimeoffset'],['IX','Status','nvarchar(20)'],['','Version','rowversion']]},
+ {n:'JournalEntries',x:40,y:590,c:[['PK','Sequence','bigint identity'],['FK UQ','OperationTypeId','int'],['FK UQ','PaymentId','bigint null'],['FK UQ','PayoutId','bigint null'],['FK UQ','ChargebackId','bigint null'],['','Description','nvarchar(max)'],['','PostedAt','datetimeoffset']]},
+ {n:'Postings',x:450,y:590,c:[['PK FK','JournalEntrySequence','bigint'],['PK','Line','int'],['IX','Account','nvarchar(200)'],['','Amount','decimal(19,4)']]},
+ {n:'AccountBalances',x:860,y:590,c:[['PK','Account','nvarchar(200)'],['','Balance','decimal(19,4)']]},
+ {n:'OperationTypes',x:450,y:780,c:[['PK','Id','int'],['UQ','Name','nvarchar(20)']]},
+ {n:'Merchants',x:450,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['','PayoutsEnabled','bit'],['','Version','rowversion']]},
+ {n:'Outbox',x:40,y:930,c:[['PK','Id','bigint identity'],['UQ','Kind','nvarchar(20)'],['UQ','PayoutId','nvarchar(64)'],['','MerchantId','nvarchar(64)'],['','Amount','decimal(19,4)'],['IX','Status','nvarchar(20)'],['IX','NextAttemptAt','datetimeoffset'],['','Attempts','int'],['','LastError','nvarchar(max) null'],['','CreatedAt','datetimeoffset'],['','CompletedAt','datetimeoffset null']]},
+ {n:'StripeEventIssues',x:450,y:930,c:[['PK','Id','bigint identity'],['UQ','EventId','nvarchar(255)'],['','Type','nvarchar(100)'],['','Account','nvarchar(64) null'],['','Reason','nvarchar(max)'],['','Payload','nvarchar(max)'],['','ReceivedAt','datetimeoffset'],['','ResolvedAt','datetimeoffset null']]},
+ {n:'StripeEventCursors',x:860,y:930,c:[['PK','Account','nvarchar(64)'],['','ReadUpTo','datetimeoffset null']]},
 ];
 const W=300,H=36,R=26;
 const box=t=>{const h=H+t.c.length*R;return `<rect x="${t.x}" y="${t.y}" width="${W}" height="${h}" rx="6" fill="var(--card)" stroke="var(--line)"/>
@@ -72,7 +77,11 @@ ${t.c.map(([k,n,ty],i)=>{const y=t.y+H+i*R;return `${i?`<line x1="${t.x}" x2="${
 <text x="${t.x+58}" y="${y+18}" font-size="13" fill="${n==='Version'?'var(--mute)':'currentColor'}" font-weight="${k.includes('PK')?600:400}">${n}</text>
 <text x="${t.x+W-12}" y="${y+18}" font-size="12" fill="var(--mute)" text-anchor="end">${ty}</text>`}).join('')}`};
 const row=(t,i)=>t.y+H+i*R+13;
-const [P,C,O,J,S,A,Y]=T;
+const [P,C,O,J,S,A,Y,M]=T;
+const bottom=t=>t.y+H+t.c.length*R;
+// A foreign key from Merchants down to the top of a table: one at the merchant, many at the table.
+const owns=(x1,pts,x2,t)=>`<path d="M${x1} ${row(M,0)}${pts}V${t.y}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${x1} ${row(M,0)-7}v14M${x2-8} ${t.y}L${x2} ${t.y-12}L${x2+8} ${t.y}M${x2-7} ${t.y-16}h14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>`;
 const lab=(x,y,s,col,a='start')=>`<text x="${x}" y="${y}" font-size="12" fill="${col}" text-anchor="${a}">${s}</text>`;
 const fk=(x1,y1,pts,x2)=>`<path d="M${x1} ${y1}${pts}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
 <path d="M${x1-7} ${y1+6}h14M${x2-8} ${J.y}L${x2} ${J.y-12}L${x2+8} ${J.y}M${x2-7} ${J.y-16}h14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>`;
@@ -88,15 +97,21 @@ ${lab(395,row(J,0)-8,'2+ lines','var(--pru)','middle')}
 <path d="M${S.x+W} ${row(S,2)}H805V${row(A,0)}H${A.x}" fill="none" stroke="var(--car)" stroke-width="1.6" stroke-dasharray="6 4"/>
 <path d="M${S.x+W} ${row(S,2)-8}L${S.x+W+12} ${row(S,2)}L${S.x+W} ${row(S,2)+8}M${A.x-4} ${row(A,0)-7}v14" fill="none" stroke="var(--car)" stroke-width="1.6"/>
 ${lab(778,row(S,2)-8,'sum into','var(--car)','middle')}
-${fk(190,P.y+H+8*R,`V${J.y}`,190)}
-${fk(600,C.y+H+8*R,`V320H250V${J.y}`,250)}
-${fk(1010,O.y+H+6*R,`V340H290V${J.y}`,290)}
-${lab(182,318,'capture, settle,','var(--pru)','end')}${lab(182,334,'chargeback','var(--pru)','end')}
-${lab(440,312,'opened, won','var(--pru)','middle')}
-${lab(700,332,'payout, paid, failed','var(--pru)','middle')}
+${fk(190,bottom(P),`V${J.y}`,190)}
+${fk(600,bottom(C),`V540H250V${J.y}`,250)}
+${fk(1010,bottom(O),`V560H290V${J.y}`,290)}
+${lab(182,540,'capture, settle,','var(--pru)','end')}${lab(182,556,'chargeback','var(--pru)','end')}
+${lab(440,532,'opened, won','var(--pru)','middle')}
+${lab(700,552,'payout, paid, failed','var(--pru)','middle')}
+${owns(M.x,`H190`,190,P)}${owns(M.x+W,`H1010`,1010,O)}
+<path d="M600 ${bottom(M)}V${C.y}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M593 ${bottom(M)+6}h14M592 ${C.y}L600 ${C.y-12}L608 ${C.y}M593 ${C.y-16}h14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+${lab(300,row(M,0)-8,'sold by','var(--pru)','middle')}${lab(608,bottom(M)+24,'charged to','var(--pru)')}${lab(900,row(M,0)-8,'paid to','var(--pru)','middle')}
+<line x1="40" x2="1160" y1="890" y2="890" stroke="var(--line)"/>
+${lab(40,914,'The Stripe integration&#39;s own state: no foreign keys, rows name payouts and accounts by their outside ids','var(--mute)')}
 <path d="M${Y.x} ${row(Y,0)}H410V${row(J,1)}H${J.x+W}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
 <path d="M${Y.x-4} ${row(Y,0)-7}v14M${J.x+W} ${row(J,1)-8}L${J.x+W+12} ${row(J,1)}L${J.x+W} ${row(J,1)+8}M${J.x+W+16} ${row(J,1)-7}v14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
-${lab(418,row(Y,0)-8,'names','var(--pru)')}`;
+${lab(446,row(Y,0)-8,'names','var(--pru)','end')}`;
 document.getElementById('erd').innerHTML=links+T.map(box).join('');
 }
 </script>
