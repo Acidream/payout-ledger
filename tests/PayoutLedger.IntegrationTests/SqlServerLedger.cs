@@ -1,0 +1,46 @@
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
+using PayoutLedger.Application;
+using PayoutLedger.Infrastructure;
+
+namespace PayoutLedger.IntegrationTests;
+
+/// <summary>
+/// A fresh SQL Server database per test, wired up exactly like the app. LocalDB by default; set
+/// PAYOUT_LEDGER_TEST_DB to a connection string for another server (its database name is replaced).
+/// </summary>
+public sealed class SqlServerLedger(Action<IServiceCollection>? configure = null) : IAsyncLifetime
+{
+    private ServiceProvider _services = null!;
+
+    public async Task InitializeAsync()
+    {
+        var connectionString = new SqlConnectionStringBuilder(
+            Environment.GetEnvironmentVariable("PAYOUT_LEDGER_TEST_DB") ?? Infrastructure.DependencyInjection.LocalDbConnectionString)
+        {
+            InitialCatalog = $"PayoutLedgerTest_{Guid.NewGuid():N}",
+        }.ConnectionString;
+
+        var services = new ServiceCollection()
+            .AddPayoutLedgerApplication()
+            .AddPayoutLedgerInfrastructure(connectionString);
+        configure?.Invoke(services);
+        _services = services.BuildServiceProvider();
+        await _services.EnsurePayoutLedgerDatabaseAsync();
+    }
+
+    /// <summary>Runs <paramref name="use"/> in its own scope (own DbContext), like one request.</summary>
+    public async Task<T> Run<T>(Func<PaymentsService, Task<T>> use)
+    {
+        await using var scope = _services.CreateAsyncScope();
+        return await use(scope.ServiceProvider.GetRequiredService<PaymentsService>());
+    }
+
+    public Task Run(Func<PaymentsService, Task> use) => Run(async s => { await use(s); return 0; });
+
+    public async Task DisposeAsync()
+    {
+        await _services.DeletePayoutLedgerDatabaseAsync();
+        await _services.DisposeAsync();
+    }
+}

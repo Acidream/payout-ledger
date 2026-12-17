@@ -3,6 +3,10 @@
     <OutputType>Exe</OutputType>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\PayoutLedger\PayoutLedger.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\PayoutLedger.Application\PayoutLedger.Application.csproj" />
+    <ProjectReference Include="..\..\src\PayoutLedger.Infrastructure\PayoutLedger.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

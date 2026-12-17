@@ -1,4 +1,4 @@
-namespace PayoutLedger;
+namespace PayoutLedger.Domain.Ledger;
 
 public sealed record Account(string Code)
 {
@@ -6,8 +6,8 @@ public sealed record Account(string Code)
 }
 
 /// <summary>
-/// The chart of accounts used by <see cref="PaymentsBook"/>. Balances are debits minus credits,
-/// so money the platform holds is positive and money it owes or earned is negative.
+/// The chart of accounts. Balances are debits minus credits, so money the platform holds is
+/// positive and money it owes (to merchants) or earned (fees) is negative.
 /// </summary>
 public static class Accounts
 {

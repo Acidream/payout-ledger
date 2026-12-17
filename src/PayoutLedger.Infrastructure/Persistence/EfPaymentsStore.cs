@@ -1,0 +1,104 @@
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using PayoutLedger.Application;
+using PayoutLedger.Domain.Ledger;
+using PayoutLedger.Domain.Payments;
+
+namespace PayoutLedger.Infrastructure.Persistence;
+
+internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
+{
+    private const int MaxAttempts = 5;
+
+    public async Task<T> InTransactionAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken)
+    {
+        // Read committed, plus the two rules of IPaymentsStore:
+        // - Balances: LockBalanceAsync holds the row until commit, so a second payout waits and then
+        //   reads the new balance instead of paying the same money twice.
+        // - Payments, payouts, chargebacks: not locked, but versioned. Confirm and fail of the same
+        //   payout can both read "in transit"; whichever saves second finds the version changed.
+        //
+        // The loser of any race (changed version, deadlock, the same webhook inserting the same
+        // payment twice) is rolled back and runs again. On the second run it reads what the winner
+        // wrote: the idempotency checks make it a no-op, or a domain rule refuses it.
+        for (var attempt = 1; ; attempt++)
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            try
+            {
+                var result = await work(cancellationToken);
+                await db.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return result;
+            }
+            catch (Exception ex) when (attempt < MaxAttempts && IsLostRace(ex))
+            {
+                db.ChangeTracker.Clear();
+                await Task.Delay(Random.Shared.Next(5, 20 * attempt), cancellationToken);
+            }
+            catch
+            {
+                db.ChangeTracker.Clear(); // drop half-done changes so the context can be used again
+                throw;
+            }
+        }
+    }
+
+    private static bool IsLostRace(Exception ex) =>
+        ex is DbUpdateConcurrencyException // a versioned row changed since this unit read it
+        || (ex as SqlException ?? ex.InnerException as SqlException)?.Number is
+            1205 // chosen as deadlock victim
+            or 2601 or 2627; // duplicate key in a unique index / primary key
+
+
+    public Task<Payment?> FindPaymentAsync(string id, CancellationToken cancellationToken) =>
+        db.Payments.FindAsync([id], cancellationToken).AsTask();
+
+    public Task<Payout?> FindPayoutAsync(string id, CancellationToken cancellationToken) =>
+        db.Payouts.FindAsync([id], cancellationToken).AsTask();
+
+    public Task<Chargeback?> FindChargebackAsync(string id, CancellationToken cancellationToken) =>
+        db.Chargebacks.FindAsync([id], cancellationToken).AsTask();
+
+    public Task<JournalEntry?> FindEntryAsync(string idempotencyKey, CancellationToken cancellationToken) =>
+        db.JournalEntries.FirstOrDefaultAsync(e => e.IdempotencyKey == idempotencyKey, cancellationToken);
+
+    // UPDLOCK: no other unit can lock (and so update) the row until this transaction ends.
+    // HOLDLOCK: the same for a row that does not exist yet, so two units cannot both create it.
+    // A row this unit already locked (maybe changed and not saved yet) is used as it is.
+    public async Task<AccountBalance> LockBalanceAsync(Account account, CancellationToken cancellationToken)
+    {
+        if (db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("LockBalanceAsync needs a transaction: call it inside InTransactionAsync.");
+
+        var balance = db.AccountBalances.Local.FirstOrDefault(b => b.Account == account)
+            ?? await db.AccountBalances
+                .FromSql($"SELECT * FROM AccountBalances WITH (UPDLOCK, HOLDLOCK) WHERE Account = {account.Code}")
+                .SingleOrDefaultAsync(cancellationToken);
+        if (balance is not null)
+            return balance;
+
+        balance = new AccountBalance(account);
+        db.AccountBalances.Add(balance);
+        return balance;
+    }
+
+    public async Task<decimal> ReadBalanceAsync(Account account, CancellationToken cancellationToken) =>
+        await db.AccountBalances.AsNoTracking()
+            .Where(b => b.Account == account)
+            .Select(b => (decimal?)b.Balance)
+            .SingleOrDefaultAsync(cancellationToken) ?? 0m;
+
+    public void Add(Payment payment) => db.Payments.Add(payment);
+    public void Add(Payout payout) => db.Payouts.Add(payout);
+    public void Add(Chargeback chargeback) => db.Chargebacks.Add(chargeback);
+    public void Add(JournalEntry entry) => db.JournalEntries.Add(entry);
+
+    public async Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken) =>
+        await db.JournalEntries.AsNoTracking().OrderBy(e => e.Sequence).ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<AccountBalance>> ListBalancesAsync(CancellationToken cancellationToken) =>
+        (await db.AccountBalances.AsNoTracking().ToListAsync(cancellationToken))
+            .OrderBy(b => b.Account.Code, StringComparer.Ordinal)
+            .ToList();
+}

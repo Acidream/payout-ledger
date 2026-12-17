@@ -11,6 +11,6 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\PayoutLedger\PayoutLedger.csproj" />
+    <ProjectReference Include="..\..\src\PayoutLedger.Domain\PayoutLedger.Domain.csproj" />
   </ItemGroup>
 </Project>

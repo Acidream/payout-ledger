@@ -1,11 +1,14 @@
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/PayoutLedger/PayoutLedger.csproj" />
+    <Project Path="src/PayoutLedger.Domain/PayoutLedger.Domain.csproj" />
+    <Project Path="src/PayoutLedger.Application/PayoutLedger.Application.csproj" />
+    <Project Path="src/PayoutLedger.Infrastructure/PayoutLedger.Infrastructure.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/PayoutLedger.Demo/PayoutLedger.Demo.csproj" />
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="tests/PayoutLedger.Tests/PayoutLedger.Tests.csproj" />
+    <Project Path="tests/PayoutLedger.Domain.Tests/PayoutLedger.Domain.Tests.csproj" />
+    <Project Path="tests/PayoutLedger.IntegrationTests/PayoutLedger.IntegrationTests.csproj" />
   </Folder>
 </Solution>
