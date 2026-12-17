@@ -115,7 +115,7 @@ Stripe's fees on the platform are posted to a new account, `platform:processor_f
 **Outbox.** `InTransactionAsync` may run its work several times, and a call to Stripe can't be rolled back, so use cases never call Stripe themselves:
 
 - A payout use case writes its Stripe instructions to an `Outbox` table, in the same transaction as its journal entry.
-- A background worker carries them out after commit, with the payout's id as the `Idempotency-Key`.
+- A background worker carries them out after commit, with the payout's id as the `Idempotency-Key`. Stripe forgets a key after 24 hours and takes a later request with it as new, while an instruction can be retried later than that (reconciliation requeues one that gave up). So before making a Transfer or a Payout the worker looks for one already made for the payout: the Transfer by its `transfer_group`, the Payout by its `metadata[ledger_payout]` among those made since the ledger's payout.
 - Application has one port for writing instructions; Infrastructure implements it.
 
 | Ledger step | Outbox instructions |
@@ -124,7 +124,7 @@ Stripe's fees on the platform are posted to a new account, `platform:processor_f
 | `payout.failed` | Reverse the Transfer (the money returns from the merchant's Stripe balance to the platform), then `FailPayoutAsync`. |
 
 **Errors.**
-- **Temporary** (network, 5xx, rate limit): retry with backoff, using the same idempotency key.
+- **Temporary** (network, 5xx, rate limit): retry with backoff, using the same idempotency key, and looking first for what an earlier attempt made.
 - **Permanent** (invalid request, not enough platform balance, account can't receive transfers): mark the instruction failed and call `FailPayoutAsync`, which returns the money to the merchant's available balance.
 
 ## Reconciliation

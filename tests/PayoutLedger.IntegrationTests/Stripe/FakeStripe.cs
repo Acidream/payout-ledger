@@ -26,9 +26,23 @@ internal sealed class FakeStripe : IStripeGateway
 
     public int TransferCalls { get; private set; }
 
+    /// <summary>The ledger payout of every transfer and payout Stripe made, a second one for the same payout included.</summary>
+    public List<string> TransfersMade { get; } = [];
+    public List<string> PayoutsMade { get; } = [];
+
+    /// <summary>Idempotency keys Stripe still remembers: a request with one of them gets what the first one did.</summary>
+    private readonly HashSet<string> _idempotencyKeys = [];
+
     /// <summary>Set to make the next calls of that kind fail.</summary>
     public Exception? FailTransfers { get; set; }
     public Exception? FailConnectedPayouts { get; set; }
+
+    /// <summary>Set to make the next calls of that kind do their work, then fail as if the response were lost on the way back.</summary>
+    public Exception? LoseTransferResponses { get; set; }
+    public Exception? LoseConnectedPayoutResponses { get; set; }
+
+    /// <summary>A day passes: Stripe removes idempotency keys after 24 hours and takes a request that reuses one as new.</summary>
+    public void ForgetIdempotencyKeys() => _idempotencyKeys.Clear();
 
     public Task<ChargeFacts> GetPaymentChargeAsync(string paymentIntentId, CancellationToken cancellationToken) =>
         Charges.TryGetValue(paymentIntentId, out var charge)
@@ -50,7 +64,7 @@ internal sealed class FakeStripe : IStripeGateway
     public Task<TransferFacts?> FindTransferAsync(string payoutId, CancellationToken cancellationToken) =>
         Task.FromResult(Transfers.GetValueOrDefault(payoutId));
 
-    public Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, CancellationToken cancellationToken) =>
+    public Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, DateTimeOffset createdAfter, CancellationToken cancellationToken) =>
         Task.FromResult(ConnectedPayouts.TryGetValue(payoutId, out var payout) && payout.Account == account ? payout.Payout : null);
 
     public Task SendTransferAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken)
@@ -58,8 +72,14 @@ internal sealed class FakeStripe : IStripeGateway
         TransferCalls++;
         if (FailTransfers is { } error)
             throw error;
-        Transfers.TryAdd(payoutId, new TransferFacts($"tr_{payoutId}", amount, 0)); // idempotent, like Stripe's key
-        Balance = Balance with { Available = Balance.Available - amount };
+        if (_idempotencyKeys.Add($"{payoutId}:transfer"))
+        {
+            TransfersMade.Add(payoutId);
+            Transfers.TryAdd(payoutId, new TransferFacts($"tr_{payoutId}", amount, 0));
+            Balance = Balance with { Available = Balance.Available - amount };
+        }
+        if (LoseTransferResponses is { } lost)
+            throw lost;
         return Task.CompletedTask;
     }
 
@@ -67,7 +87,13 @@ internal sealed class FakeStripe : IStripeGateway
     {
         if (FailConnectedPayouts is { } error)
             throw error;
-        ConnectedPayouts.TryAdd(payoutId, (account, new ConnectedPayoutFacts($"po_stripe_{payoutId}", "pending")));
+        if (_idempotencyKeys.Add($"{payoutId}:payout"))
+        {
+            PayoutsMade.Add(payoutId);
+            ConnectedPayouts.TryAdd(payoutId, (account, new ConnectedPayoutFacts($"po_stripe_{payoutId}", "pending")));
+        }
+        if (LoseConnectedPayoutResponses is { } lost)
+            throw lost;
         return Task.CompletedTask;
     }
 

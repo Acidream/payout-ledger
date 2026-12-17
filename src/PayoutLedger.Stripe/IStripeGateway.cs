@@ -22,7 +22,9 @@ public sealed record BalanceFacts(long Available, long Pending);
 /// <summary>
 /// Every call the integration makes to Stripe. Implemented with Stripe.net by <see cref="StripeGateway"/>,
 /// and by a fake in the tests. Calls that move money take the ledger payout's id, which makes
-/// their idempotency keys: called again, Stripe returns what it did the first time.
+/// their idempotency keys: called again within 24 hours, Stripe returns what it did the first time.
+/// Stripe removes a key after that and takes a later call as new, so a caller that may retry later
+/// looks for what an earlier call made (<see cref="FindTransferAsync"/>, <see cref="FindConnectedPayoutAsync"/>) first.
 /// Errors: <see cref="StripeRefusedException"/> is final; anything else may succeed on a retry.
 /// </summary>
 public interface IStripeGateway
@@ -42,7 +44,8 @@ public interface IStripeGateway
     Task<TransferFacts?> FindTransferAsync(string payoutId, CancellationToken cancellationToken);
 
     /// <summary>The payout made on the merchant's account for a ledger payout, if any.</summary>
-    Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, CancellationToken cancellationToken);
+    /// <param name="createdAfter">When the ledger made its payout: Stripe's cannot be older, so older ones are not looked at.</param>
+    Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, DateTimeOffset createdAfter, CancellationToken cancellationToken);
 
     /// <summary>Moves the payout's amount from the platform to the merchant's account.</summary>
     Task SendTransferAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken);

@@ -9,8 +9,10 @@ namespace PayoutLedger.Stripe;
 
 /// <summary>
 /// Carries out the outbox's <see cref="PayoutInstruction"/>s at Stripe, after the units that wrote
-/// them have committed. Every call takes the payout's id as its idempotency key, so running an
-/// instruction again (after a crash or a temporary error) does not move money twice.
+/// them have committed. Running an instruction again, after a crash or a temporary error, does not
+/// move money twice: every call takes the payout's id as its idempotency key, and as Stripe forgets
+/// those after 24 hours while an instruction can be tried again later than that (requeued by
+/// reconciliation), the runner also looks for what Stripe made before making it.
 /// </summary>
 public sealed class PayoutInstructionRunner(
     PaymentsDbContext db, IStripeGateway stripe, IServiceScopeFactory scopes, StripeOptions options,
@@ -58,30 +60,39 @@ public sealed class PayoutInstructionRunner(
         }
     }
 
-    /// <summary>Transfer to the merchant's account, then pay out from it. Refused for good: the money goes back to the merchant's available balance.</summary>
+    /// <summary>
+    /// Transfer to the merchant's account, then pay out from it, each unless an earlier attempt made it
+    /// already. Refused for good: the money goes back to the merchant's available balance.
+    /// </summary>
     private async Task SendAsync(OutboxInstruction instruction, CancellationToken cancellationToken)
     {
         var amount = StripeAmounts.ToMinorUnits(instruction.Amount);
-        try
+        if (await stripe.FindTransferAsync(instruction.PayoutId, cancellationToken) is null)
         {
-            await stripe.SendTransferAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, cancellationToken);
-        }
-        catch (StripeRefusedException ex)
-        {
-            await FailInLedgerAsync(instruction, $"Transfer refused: {ex.Message}", cancellationToken);
-            return;
+            try
+            {
+                await stripe.SendTransferAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, cancellationToken);
+            }
+            catch (StripeRefusedException ex)
+            {
+                await FailInLedgerAsync(instruction, $"Transfer refused: {ex.Message}", cancellationToken);
+                return;
+            }
         }
 
-        try
+        if (await stripe.FindConnectedPayoutAsync(instruction.MerchantId, instruction.PayoutId, instruction.CreatedAt, cancellationToken) is null)
         {
-            await stripe.CreateConnectedPayoutAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, cancellationToken);
-        }
-        catch (StripeRefusedException ex)
-        {
-            // The money reached the merchant's Stripe balance but cannot leave it: take it back first.
-            await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
-            await FailInLedgerAsync(instruction, $"Payout refused: {ex.Message}", cancellationToken);
-            return;
+            try
+            {
+                await stripe.CreateConnectedPayoutAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, cancellationToken);
+            }
+            catch (StripeRefusedException ex)
+            {
+                // The money reached the merchant's Stripe balance but cannot leave it: take it back first.
+                await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
+                await FailInLedgerAsync(instruction, $"Payout refused: {ex.Message}", cancellationToken);
+                return;
+            }
         }
 
         instruction.Complete(clock.GetUtcNow());

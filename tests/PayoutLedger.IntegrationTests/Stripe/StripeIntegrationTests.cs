@@ -260,6 +260,44 @@ public class StripeIntegrationTests : IAsyncLifetime
         Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
     }
 
+    [Fact]
+    public async Task Transfer_made_before_Stripe_forgot_its_key_is_not_made_again()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.LoseTransferResponses = new HttpRequestException("The response timed out."); // Stripe made it all the same
+        await RunOutbox();
+        _stripe.LoseTransferResponses = null;
+        await GiveUpOutbox();
+        _stripe.ForgetIdempotencyKeys(); // a day later, reconciliation requeues it
+
+        await Reconcile();
+        await RunOutbox();
+
+        Assert.Equal(["po1"], _stripe.TransfersMade);
+        Assert.Equal(["po1"], _stripe.PayoutsMade);
+        Assert.Equal(OutboxStatus.Done, Assert.Single(await Outbox()).Status);
+    }
+
+    [Fact]
+    public async Task Payout_made_before_Stripe_forgot_its_key_is_not_made_again()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.LoseConnectedPayoutResponses = new HttpRequestException("The response timed out."); // Stripe made it all the same
+        await RunOutbox();
+        _stripe.LoseConnectedPayoutResponses = null;
+        await GiveUpOutbox();
+        _stripe.ForgetIdempotencyKeys(); // a day later, reconciliation requeues it
+
+        await Reconcile();
+        await RunOutbox();
+
+        Assert.Equal(["po1"], _stripe.TransfersMade);
+        Assert.Equal(["po1"], _stripe.PayoutsMade);
+        Assert.Equal(OutboxStatus.Done, Assert.Single(await Outbox()).Status);
+    }
+
     // Reconciliation
 
     [Fact]
@@ -300,15 +338,7 @@ public class StripeIntegrationTests : IAsyncLifetime
     {
         await StripeSale("pi_1", 10000, fee: 175);
         await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
-        _stripe.FailTransfers = new HttpRequestException("Connection reset.");
-        await _ledger.RunDb(async db =>
-        {
-            var instruction = await db.OutboxInstructions.SingleAsync();
-            for (var i = 0; i < PayoutInstructionRunner.MaxAttempts; i++)
-                instruction.RetryLater("Connection reset.", DateTimeOffset.UtcNow, PayoutInstructionRunner.MaxAttempts);
-            return await db.SaveChangesAsync();
-        });
-        _stripe.FailTransfers = null;
+        await GiveUpOutbox();
 
         var report = await Reconcile();
         await RunOutbox();
@@ -355,6 +385,15 @@ public class StripeIntegrationTests : IAsyncLifetime
             payload, signature ?? EventUtility.GenerateSignatureHeader(payload, secret, null), Secret, default));
 
     private Task RunOutbox() => Scoped<PayoutInstructionRunner, int>(r => r.RunDueAsync(default));
+
+    /// <summary>The outbox's instruction fails until the runner gives up on it, as after hours of Stripe errors.</summary>
+    private Task GiveUpOutbox() => _ledger.RunDb(async db =>
+    {
+        var instruction = await db.OutboxInstructions.SingleAsync();
+        while (instruction.Status != OutboxStatus.GaveUp)
+            instruction.RetryLater("Connection reset.", DateTimeOffset.UtcNow, PayoutInstructionRunner.MaxAttempts);
+        return await db.SaveChangesAsync();
+    });
 
     private Task<ReconciliationReport> Reconcile() => Scoped<StripeReconciler, ReconciliationReport>(r => r.RunAsync(default));
 

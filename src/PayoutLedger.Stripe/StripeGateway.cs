@@ -55,11 +55,17 @@ internal sealed class StripeGateway(StripeClient client) : IStripeGateway
             : null;
     });
 
-    public Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, CancellationToken cancellationToken) => Call(async () =>
+    public Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, DateTimeOffset createdAfter, CancellationToken cancellationToken) => Call(async () =>
     {
-        // Stripe cannot filter payouts by metadata; the merchant's recent payouts are few, as the platform makes each one.
+        // Stripe cannot filter payouts by metadata: look at each made since the ledger's payout, which are
+        // few as the platform makes them all. From an hour earlier, in case Stripe's clock and the host's differ.
+        var options = new PayoutListOptions
+        {
+            Limit = 100,
+            Created = new DateRangeOptions { GreaterThanOrEqual = (createdAfter - TimeSpan.FromHours(1)).UtcDateTime },
+        };
         var requestOptions = new RequestOptions { StripeAccount = account };
-        await foreach (var payout in client.V1.Payouts.ListAutoPagingAsync(new PayoutListOptions { Limit = 100 }, requestOptions, cancellationToken))
+        await foreach (var payout in client.V1.Payouts.ListAutoPagingAsync(options, requestOptions, cancellationToken))
         {
             if (payout.Metadata?.GetValueOrDefault(LedgerPayoutKey) == payoutId)
                 return new ConnectedPayoutFacts(payout.Id, payout.Status);

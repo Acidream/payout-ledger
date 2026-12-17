@@ -72,7 +72,7 @@ public class StripeTestModeTests(ITestOutputHelper output) : IAsyncLifetime
         await Scoped<PayoutInstructionRunner, int>(r => r.RunDueAsync(default));
         var stripe = ledger.Services.GetRequiredService<IStripeGateway>();
         Assert.NotNull(await stripe.FindTransferAsync(payout.ExternalId.Value, default));
-        Assert.NotNull(await stripe.FindConnectedPayoutAsync(acct, payout.ExternalId.Value, default));
+        Assert.NotNull(await stripe.FindConnectedPayoutAsync(acct, payout.ExternalId.Value, payout.CreatedAt, default));
 
         var disputedId = await Scoped<StripeCommands, string>(c => c.TakeTestPaymentAsync(acct, 50m, default, "pm_card_createDispute"));
         await Eventually("chargeback opened from charge.dispute.funds_withdrawn", () => Exists(async s =>

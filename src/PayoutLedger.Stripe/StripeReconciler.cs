@@ -134,7 +134,7 @@ public sealed class StripeReconciler(
                 continue;
             }
 
-            switch ((await stripe.FindConnectedPayoutAsync(account, payoutId, cancellationToken))?.Status)
+            switch ((await stripe.FindConnectedPayoutAsync(account, payoutId, payout.CreatedAt, cancellationToken))?.Status)
             {
                 case "paid":
                     await InScope((s, ct) => s.ConfirmPayoutAsync(payoutId, ct), cancellationToken);
