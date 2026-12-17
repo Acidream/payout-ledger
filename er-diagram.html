@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payout ledger ER diagram</title>
+<meta name="claude:search" content="Entity-relationship diagram of a payout ledger database on SQL Server: payments, chargebacks, payouts, operation types, a double-entry journal with postings, and running account balances. Shows every column with its SQL type and key, the foreign keys from each journal entry to the row it posted for, and the one link kept only by naming convention. Reads like a database schema chart or ERD.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#e4e7ee);--mute:light-dark(#5b6170,#9aa1b0);--line:light-dark(#d5d8de,#2c313b);--car:light-dark(#c1121f,#ff6b74);--pru:light-dark(#0b4f8a,#6aaee8);--head:light-dark(#0b4f8a,#163a5c);--card:light-dark(#fff,#151920)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Literata,Georgia,serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:600;font-size:clamp(32px,4.4vw,48px);line-height:1.05;margin:0 0 12px}
+h2{font-weight:600;font-size:24px;line-height:1.15;margin:0 0 12px}
+p.lede{max-width:68ch;margin:0;color:var(--mute)}
+.scroll{overflow-x:auto}
+figure{margin:24px 0 0}
+svg{display:block;width:100%;min-width:760px;height:auto;font-family:Literata,Georgia,serif}
+figcaption{max-width:70ch;margin-top:12px;color:var(--mute);font-size:15px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px 48px}
+.cols h3{font-size:18px;margin:0 0 4px;font-weight:600}
+.cols p{margin:0;max-width:60ch}
+code{font-size:.9em;overflow-wrap:anywhere}
+.note{border-top:1px solid var(--line)}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>Payout ledger database</h1>
+<p class="lede">Seven tables on SQL Server, joined by the database&#39;s own numeric ids; the ids callers send are kept apart, unique, in ExternalId. Every journal entry names its operation and the payment, payout or chargeback it posted for, and a unique index lets each operation post once per row.</p>
+<figure>
+<div class="scroll"><svg id="erd" viewBox="0 0 1200 700" role="img" aria-label="Payments, Chargebacks and Payouts on top; JournalEntries, Postings and AccountBalances below. Chargebacks reference Payments, Postings reference JournalEntries, and JournalEntries reference their operation type and the payment, payout or chargeback they post for, all by numeric foreign key; only Postings to AccountBalances is a naming convention."></svg></div>
+<figcaption>Solid blue lines are foreign keys in the database. Chargebacks and Postings cascade on delete; the journal&#39;s four never do, so ledger rows are never removed. The dashed red line is kept by convention, with no constraint behind it. Types are what EF Core maps from <code>PaymentsDbContext</code>; the repo has no migrations.</figcaption>
+</figure>
+</div></header>
+
+<section class="band note"><div class="wrap">
+<h2>What the diagram does not show</h2>
+<div class="cols">
+<div><h3>Money is exact</h3><p>Every amount is <code>decimal(19,4)</code>. <code>Payment.Net</code> (gross minus fee) is computed in code and not stored.</p></div>
+<div><h3>Two ways to stop lost updates</h3><p>Payments, Payouts and Chargebacks carry a <code>rowversion</code> column the domain never sees; a stale save throws <code>DbUpdateConcurrencyException</code>. AccountBalances has none: rows are read <code>WITH (UPDLOCK, HOLDLOCK)</code> inside the transaction instead.</p></div>
+<div><h3>A posting cannot happen twice</h3><p>The unique index <code>UX_JournalEntries_Source</code> on the operation and the three ids (NULLs count as equal) rejects a retried webhook or job at the database, not only in code. The check constraint <code>CK_JournalEntries_Source</code> makes each operation set exactly its own ids, so none can slip past the index.</p></div>
+<div><h3>Inner and outer ids</h3><p>Rows join on <code>bigint</code> ids from HiLo sequences, which EF Core assigns on add, so an entry can name a row saved in the same transaction. The processor&#39;s id lives in <code>ExternalId</code> (up to 64 characters, unique); the use cases find rows by it. The journal&#39;s <code>Sequence</code> stays an identity, as it records posting order.</p></div>
+<div><h3>There is no Merchants table</h3><p><code>MerchantId</code> is free text on three tables. A merchant's money lives in the accounts <code>merchant:{id}:pending</code> and <code>merchant:{id}:available</code>, beside <code>platform:cash</code>, <code>platform:payouts_in_transit</code> and <code>platform:fee_revenue</code>.</p></div>
+<div><h3>Which id an entry carries</h3><p>Capture and Settle entries set <code>PaymentId</code>; Payout, PayoutPaid and PayoutFailed set <code>PayoutId</code>; ChargebackOpened and ChargebackWon set <code>ChargebackId</code> and the payment&#39;s <code>PaymentId</code>, so one query finds every entry that moved a payment&#39;s money.</p></div>
+<div><h3>Statuses are strings</h3><p>Payout status is InTransit, Paid or Failed; chargeback status is Open, Won or Lost, both <code>nvarchar(max)</code>. The journal&#39;s operation is a number, named in the OperationTypes table.</p></div>
+<div><h3>Balances are a cache of the journal</h3><p>Each AccountBalances row is the sum of the postings on its account (debits positive, credits negative), kept so a balance is one row to read.</p></div>
+</div>
+</div></section>
+
+<script>
+{
+const T=[
+ {n:'Payments',x:40,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['','MerchantId','nvarchar(max)'],['','Gross','decimal(19,4)'],['','Fee','decimal(19,4)'],['','Settled','bit'],['','Disputed','decimal(19,4)'],['','Version','rowversion']]},
+ {n:'Chargebacks',x:450,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['FK','PaymentId','bigint'],['','MerchantId','nvarchar(max)'],['','Amount','decimal(19,4)'],['','Fee','decimal(19,4)'],['','Status','nvarchar(max)'],['','Version','rowversion']]},
+ {n:'Payouts',x:860,y:30,c:[['PK','Id','bigint (HiLo)'],['UQ','ExternalId','nvarchar(64)'],['','MerchantId','nvarchar(max)'],['','Amount','decimal(19,4)'],['','Status','nvarchar(max)'],['','Version','rowversion']]},
+ {n:'JournalEntries',x:40,y:410,c:[['PK','Sequence','bigint identity'],['FK UQ','OperationTypeId','int'],['FK UQ','PaymentId','bigint null'],['FK UQ','PayoutId','bigint null'],['FK UQ','ChargebackId','bigint null'],['','Description','nvarchar(max)'],['','PostedAt','datetimeoffset']]},
+ {n:'Postings',x:450,y:410,c:[['PK FK','JournalEntrySequence','bigint'],['PK','Line','int'],['IX','Account','nvarchar(200)'],['','Amount','decimal(19,4)']]},
+ {n:'AccountBalances',x:860,y:410,c:[['PK','Account','nvarchar(200)'],['','Balance','decimal(19,4)']]},
+ {n:'OperationTypes',x:450,y:600,c:[['PK','Id','int'],['UQ','Name','nvarchar(20)']]},
+];
+const W=300,H=36,R=26;
+const box=t=>{const h=H+t.c.length*R;return `<rect x="${t.x}" y="${t.y}" width="${W}" height="${h}" rx="6" fill="var(--card)" stroke="var(--line)"/>
+<path d="M${t.x} ${t.y+H}V${t.y+6}a6 6 0 0 1 6-6h${W-12}a6 6 0 0 1 6 6V${t.y+H}z" fill="var(--head)"/>
+<text x="${t.x+14}" y="${t.y+24}" fill="#fff" font-size="16" font-weight="600">${t.n}</text>
+${t.c.map(([k,n,ty],i)=>{const y=t.y+H+i*R;return `${i?`<line x1="${t.x}" x2="${t.x+W}" y1="${y}" y2="${y}" stroke="var(--line)"/>`:''}
+<text x="${t.x+12}" y="${y+17}" font-size="11" font-weight="600" fill="${k.includes('FK')?'var(--pru)':'var(--car)'}">${k}</text>
+<text x="${t.x+58}" y="${y+18}" font-size="13" fill="${n==='Version'?'var(--mute)':'currentColor'}" font-weight="${k.includes('PK')?600:400}">${n}</text>
+<text x="${t.x+W-12}" y="${y+18}" font-size="12" fill="var(--mute)" text-anchor="end">${ty}</text>`}).join('')}`};
+const row=(t,i)=>t.y+H+i*R+13;
+const [P,C,O,J,S,A,Y]=T;
+const lab=(x,y,s,col,a='start')=>`<text x="${x}" y="${y}" font-size="12" fill="${col}" text-anchor="${a}">${s}</text>`;
+const fk=(x1,y1,pts,x2)=>`<path d="M${x1} ${y1}${pts}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${x1-7} ${y1+6}h14M${x2-8} ${J.y}L${x2} ${J.y-12}L${x2+8} ${J.y}M${x2-7} ${J.y-16}h14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>`;
+const links=`
+<path d="M${P.x+W} ${row(P,0)}H395V${row(C,2)}H${C.x}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${P.x+W} ${row(P,0)-7}v14M${P.x+W+6} ${row(P,0)-7}v14" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${C.x} ${row(C,2)-8}L${C.x-12} ${row(C,2)}L${C.x} ${row(C,2)+8}M${C.x-16} ${row(C,2)-7}v14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+${lab(395,row(P,0)-8,'disputed by','var(--pru)','middle')}
+<path d="M${J.x+W} ${row(J,0)}H${S.x}" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${J.x+W+4} ${row(J,0)-7}v14M${J.x+W+10} ${row(J,0)-7}v14" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${S.x} ${row(S,0)-8}L${S.x-12} ${row(S,0)}L${S.x} ${row(S,0)+8}M${S.x-16} ${row(S,0)-7}v14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+${lab(395,row(J,0)-8,'2+ lines','var(--pru)','middle')}
+<path d="M${S.x+W} ${row(S,2)}H805V${row(A,0)}H${A.x}" fill="none" stroke="var(--car)" stroke-width="1.6" stroke-dasharray="6 4"/>
+<path d="M${S.x+W} ${row(S,2)-8}L${S.x+W+12} ${row(S,2)}L${S.x+W} ${row(S,2)+8}M${A.x-4} ${row(A,0)-7}v14" fill="none" stroke="var(--car)" stroke-width="1.6"/>
+${lab(778,row(S,2)-8,'sum into','var(--car)','middle')}
+${fk(190,P.y+H+8*R,`V${J.y}`,190)}
+${fk(600,C.y+H+8*R,`V320H250V${J.y}`,250)}
+${fk(1010,O.y+H+6*R,`V340H290V${J.y}`,290)}
+${lab(182,318,'capture, settle,','var(--pru)','end')}${lab(182,334,'chargeback','var(--pru)','end')}
+${lab(440,312,'opened, won','var(--pru)','middle')}
+${lab(700,332,'payout, paid, failed','var(--pru)','middle')}
+<path d="M${Y.x} ${row(Y,0)}H410V${row(J,1)}H${J.x+W}" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+<path d="M${Y.x-4} ${row(Y,0)-7}v14M${J.x+W} ${row(J,1)-8}L${J.x+W+12} ${row(J,1)}L${J.x+W} ${row(J,1)+8}M${J.x+W+16} ${row(J,1)-7}v14" fill="none" stroke="var(--pru)" stroke-width="1.6"/>
+${lab(418,row(Y,0)-8,'names','var(--pru)')}`;
+document.getElementById('erd').innerHTML=links+T.map(box).join('');
+}
+</script>
+</body>
+</html>

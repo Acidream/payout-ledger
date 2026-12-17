@@ -49,6 +49,8 @@ The demo drops and recreates the `PayoutLedger` database on `(localdb)\MSSQLLoca
 
 ## Tables
 
+A larger drawing of the same schema, with notes on what it does not show, is in [`er-diagram.html`](er-diagram.html): open it in a browser.
+
 Money columns are `decimal(19,4)`. `Payments`, `Payouts`, `Chargebacks`, `OperationTypes` (names of the journal's operations), `JournalEntries`, `Postings` (one row per line of an entry) and `AccountBalances` (running balance per account, updated in the same transaction as the entry).
 
 Rows are joined by the database's own `bigint` ids. The id a payment, payout or chargeback has outside (the processor's, which callers and retries send) is kept apart in a unique `ExternalId`, at most 64 characters; the use cases take and find rows by it. The numeric ids come from HiLo sequences, so EF Core assigns one on `Add` and the journal entry saved with the row can name it; `JournalEntries.Sequence` stays an identity column, as it records posting order.
