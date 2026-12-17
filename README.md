@@ -51,6 +51,60 @@ The demo drops and recreates the `PayoutLedger` database on `(localdb)\MSSQLLoca
 
 Money columns are `decimal(19,4)`. `Payments`, `Payouts`, `Chargebacks`, `JournalEntries` (unique `IdempotencyKey`), `Postings` (one row per line of an entry) and `AccountBalances` (running balance per account, updated in the same transaction as the entry).
 
+Solid lines are foreign keys (cascade delete). Dotted lines are kept by convention only: a journal entry's `IdempotencyKey` names the row it posts for (`capture:{Id}`, `settle:{Id}`, `payout:{Id}`, `payout-paid:{Id}`, `payout-failed:{Id}`, `chargeback:{Id}`, `chargeback-won:{Id}`), and a posting's `Account` is the key of its balance row. There is no merchants table: `MerchantId` is text, and a merchant's money is in the accounts `merchant:{id}:pending` and `merchant:{id}:available`.
+
+```mermaid
+erDiagram
+    Payments ||--o{ Chargebacks : "disputed by"
+    JournalEntries ||--|{ Postings : "2+ lines"
+    Postings }o..|| AccountBalances : "sum into"
+    Payments ||..o{ JournalEntries : "capture, settle"
+    Payouts ||..o{ JournalEntries : "payout, paid, failed"
+    Chargebacks ||..o{ JournalEntries : "chargeback, won"
+
+    Payments {
+        nvarchar Id PK
+        nvarchar MerchantId
+        decimal Gross
+        decimal Fee
+        bit Settled
+        decimal Disputed
+        rowversion Version
+    }
+    Chargebacks {
+        nvarchar Id PK
+        nvarchar PaymentId FK
+        nvarchar MerchantId
+        decimal Amount
+        decimal Fee
+        nvarchar Status "Open, Won, Lost"
+        rowversion Version
+    }
+    Payouts {
+        nvarchar Id PK
+        nvarchar MerchantId
+        decimal Amount
+        nvarchar Status "InTransit, Paid, Failed"
+        rowversion Version
+    }
+    JournalEntries {
+        bigint Sequence PK "identity"
+        nvarchar IdempotencyKey UK
+        nvarchar Description
+        datetimeoffset PostedAt
+    }
+    Postings {
+        bigint JournalEntrySequence PK, FK
+        int Line PK
+        nvarchar Account "indexed"
+        decimal Amount "debit +, credit -"
+    }
+    AccountBalances {
+        nvarchar Account PK
+        decimal Balance
+    }
+```
+
 ## Not in this sample
 
 EF Core migrations (the schema is created with `EnsureCreated`), an HTTP API, multiple currencies, reserves or rolling holds, refunds, and partial payouts.
