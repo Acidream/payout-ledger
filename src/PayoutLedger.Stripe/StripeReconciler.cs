@@ -33,9 +33,9 @@ public sealed class ReconciliationReport
 /// reports what is still different:
 /// <list type="number">
 /// <item>Replays events the webhooks missed, from a cursor per account, through the same handlers.</item>
-/// <item>Settles stuck payouts by what Stripe did with their transfer and payout, and requeues outbox instructions that gave up.</item>
+/// <item>Settles stuck payouts by what Stripe did with their transfer and payout, and requeues outbox instructions that gave up or whose Return was refused.</item>
 /// <item>Retries events the ledger refused, in case their cause is gone (e.g. the merchant is registered now).</item>
-/// <item>Compares the ledger's cash with the platform's Stripe balance.</item>
+/// <item>Checks every balance against its postings, and compares the ledger's cash with the platform's Stripe balance.</item>
 /// </list>
 /// A step, or one account's replay, that fails is reported as a difference and the run goes on with
 /// the next, so one broken event or call never stops the rest.
@@ -55,30 +55,31 @@ public sealed class StripeReconciler(
         var report = new ReconciliationReport();
         var merchants = await InScope((s, ct) => s.GetMerchantsAsync(ct), cancellationToken);
 
-        await StepAsync($"Replay of {PlatformAccount}", () => ReplayEventsAsync(null, report, cancellationToken), report);
+        await StepAsync($"Replay of {PlatformAccount}", () => ReplayEventsAsync(null, report, cancellationToken), report, cancellationToken);
         foreach (var merchant in merchants)
         {
             var account = merchant.ExternalId.Value;
-            await StepAsync($"Replay of {account}", () => ReplayEventsAsync(account, report, cancellationToken), report);
+            await StepAsync($"Replay of {account}", () => ReplayEventsAsync(account, report, cancellationToken), report, cancellationToken);
         }
 
-        await StepAsync("Requeuing given-up instructions", () => RequeueGivenUpInstructionsAsync(report, cancellationToken), report);
-        await StepAsync("Resolving stuck payouts", () => ResolveStuckPayoutsAsync(merchants, report, cancellationToken), report);
-        await StepAsync("Retrying refused events", () => RetryIssuesAsync(report, cancellationToken), report);
-        await StepAsync("Comparing cash", () => CompareAsync(report, cancellationToken), report);
+        await StepAsync("Requeuing given-up instructions", () => RequeueGivenUpInstructionsAsync(report, cancellationToken), report, cancellationToken);
+        await StepAsync("Resolving stuck payouts", () => ResolveStuckPayoutsAsync(merchants, report, cancellationToken), report, cancellationToken);
+        await StepAsync("Retrying refused events", () => RetryIssuesAsync(report, cancellationToken), report, cancellationToken);
+        await StepAsync("Checking balances", () => CheckBalancesAsync(report, cancellationToken), report, cancellationToken);
+        await StepAsync("Comparing cash", () => CompareAsync(report, cancellationToken), report, cancellationToken);
 
         foreach (var difference in report.Differences)
             logger.LogError("Reconciliation: {Difference}", difference);
         return report;
     }
 
-    private async Task StepAsync(string step, Func<Task> run, ReconciliationReport report)
+    private async Task StepAsync(string step, Func<Task> run, ReconciliationReport report, CancellationToken cancellationToken)
     {
         try
         {
             await run();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             db.ChangeTracker.Clear(); // what the step left unsaved must not be saved by the next one
             logger.LogError(ex, "Reconciliation: {Step} failed", step);
@@ -90,11 +91,18 @@ public sealed class StripeReconciler(
     {
         var name = account ?? PlatformAccount;
         var cursor = await db.StripeEventCursors.FindAsync([name], cancellationToken);
-        if (cursor is null)
-            db.StripeEventCursors.Add(cursor = new StripeEventCursor(name));
-
         var now = clock.GetUtcNow();
-        var from = cursor.ReadUpTo is { } readUpTo ? readUpTo - Overlap : now - options.FirstReplayWindow;
+        if (cursor?.ReadUpTo is null)
+        {
+            // Saved before anything is read: were it left open until the first event, the window would
+            // move on with the clock, and an outage longer than it would lose the events in between.
+            if (cursor is null)
+                db.StripeEventCursors.Add(cursor = new StripeEventCursor(name));
+            cursor.ReadUpTo = now - options.FirstReplayWindow;
+            await db.SaveChangesAsync(cancellationToken);
+        }
+
+        var from = cursor.ReadUpTo.Value - Overlap;
         var read = 0;
         foreach (var stripeEvent in await stripe.ListEventsAsync(account, from, cancellationToken))
         {
@@ -114,7 +122,7 @@ public sealed class StripeReconciler(
                 await processor.ParkAsync(stripeEvent, stripeEvent.ToJson(), ex.Message, cancellationToken);
                 report.Actions.Add($"kept event {stripeEvent.Id} ({stripeEvent.Type}) of {name} as an issue, as it still waits: {ex.Message}");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 // Something it needs has not arrived yet, or a call failed that may pass: keep the cursor
                 // before it, so the next run starts there again and keeps the events in order.
@@ -137,6 +145,17 @@ public sealed class StripeReconciler(
             instruction.Requeue(clock.GetUtcNow());
             report.Actions.Add($"requeued {instruction.Kind} of payout {instruction.PayoutId} (last error: {instruction.LastError})");
         }
+
+        // A refused Return is a payout that came back and is still on the merchant's Stripe balance. No
+        // other step sees it: the cash agrees, and a payout confirmed as paid before is not in transit.
+        var refusedReturns = await db.OutboxInstructions
+            .Where(o => o.Status == OutboxStatus.Failed && o.Kind == PayoutInstructionKind.Return)
+            .ToListAsync(cancellationToken);
+        foreach (var instruction in refusedReturns)
+        {
+            report.Differences.Add($"Payout {instruction.PayoutId} came back, but taking its {instruction.Amount:0.00} back from {instruction.MerchantId} was refused: {instruction.LastError} It is tried again.");
+            instruction.Requeue(clock.GetUtcNow());
+        }
         await db.SaveChangesAsync(cancellationToken);
     }
 
@@ -149,7 +168,7 @@ public sealed class StripeReconciler(
             {
                 await ResolveStuckPayoutAsync(payout, merchants, report, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 report.Differences.Add($"Payout {payout.ExternalId} could not be checked: {ex.Message}");
             }
@@ -213,11 +232,17 @@ public sealed class StripeReconciler(
             {
                 report.Differences.Add($"Event {issue.EventId} ({issue.Type}) still waits: {ex.Message}");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 report.Differences.Add($"Event {issue.EventId} ({issue.Type}) could not be retried: {ex.Message}");
             }
         }
+    }
+
+    private async Task CheckBalancesAsync(ReconciliationReport report, CancellationToken cancellationToken)
+    {
+        foreach (var (account, balance, postings) in await InScope((s, ct) => s.FindBalanceMismatchesAsync(ct), cancellationToken))
+            report.Differences.Add($"The balance of {account} is {balance:0.00##}, but its postings add up to {postings:0.00##}.");
     }
 
     /// <summary>

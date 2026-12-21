@@ -1,3 +1,4 @@
+using System.Globalization;
 using PayoutLedger.Domain;
 
 namespace PayoutLedger.Stripe;
@@ -22,6 +23,13 @@ public static class StripeAmounts
         if (NotTwoDecimal.Contains(currency))
             throw new InvalidOperationException($"The ledger keeps two decimal places; {currency} has another number.");
     }
+
+    /// <summary>
+    /// Reads an amount a person typed, such as 100 or 100.00. A comma is refused, as it could be meant
+    /// as a decimal or a thousands separator: 100,00 must not become 10000.
+    /// </summary>
+    public static bool TryParse(string text, out decimal amount) =>
+        decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out amount);
 
     public static decimal ToDecimal(long minorUnits) => minorUnits / 100m;
 

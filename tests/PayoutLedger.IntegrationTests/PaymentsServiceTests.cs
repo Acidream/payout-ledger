@@ -287,6 +287,26 @@ public class PaymentsServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Settle_job_goes_on_past_a_payment_that_fails()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var broken = await _ledger.Run(s => s.RecordCaptureAsync("broken", M, 100m, settlesOn: now.AddMinutes(-2)));
+        await _ledger.Run(s => s.RecordCaptureAsync("due", M, 100m, settlesOn: now.AddMinutes(-1)));
+        // Its settlement is in the journal already with another amount, so settling it is refused.
+        await _ledger.RunStore(store => store.InTransactionAsync(ct =>
+        {
+            store.Add(JournalEntry.Create(new EntryToPost(EntrySource.Settle(broken.Id), "Wrong",
+                [Posting.Debit(Accounts.Cash, 1m), Posting.Credit(Accounts.FeeRevenue, 1m)]), now));
+            return Task.FromResult(0);
+        }, default));
+
+        var error = await Assert.ThrowsAsync<AggregateException>(() => _ledger.Run(s => s.SettleDuePaymentsAsync()));
+
+        Assert.Contains("Settling broken failed", Assert.Single(error.InnerExceptions).Message);
+        Assert.True((await _ledger.Run(s => s.GetPaymentAsync("due"))).Settled);
+    }
+
+    [Fact]
     public async Task Payout_leaves_one_instruction_to_send_it()
     {
         await Sale("p1", 100m);

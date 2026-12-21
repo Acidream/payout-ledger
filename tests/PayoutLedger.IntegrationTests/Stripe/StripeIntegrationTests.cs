@@ -18,6 +18,7 @@ public class StripeIntegrationTests : IAsyncLifetime
     private const string Secret = "whsec_test_secret";
     private const string M = "acct_m1";
     private readonly FakeStripe _stripe = new();
+    private readonly ShiftedClock _clock = new();
     private readonly SqlServerLedger _ledger;
 
     public StripeIntegrationTests()
@@ -28,6 +29,7 @@ public class StripeIntegrationTests : IAsyncLifetime
         };
         _ledger = new SqlServerLedger(services =>
         {
+            services.AddSingleton<TimeProvider>(_clock);
             services.AddSingleton<IStripeGateway>(_stripe);
             services.AddPayoutLedgerStripe(options, runJobs: false);
         });
@@ -52,6 +54,23 @@ public class StripeIntegrationTests : IAsyncLifetime
         Assert.Equal(400, await Deliver(payload, signature: "t=1,v1=bad"));
         Assert.Equal(400, await Deliver(payload, secret: "whsec_other"));
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("garbage")]
+    [InlineData("t=1")]
+    public async Task Webhook_without_a_usable_signature_is_refused(string? header) =>
+        Assert.Equal(400, await Scoped<StripeWebhook, int>(w => w.ReceiveAsync("{}", header, Secret, default)));
+
+    [Theory]
+    [InlineData("100", 100d)]
+    [InlineData("100.50", 100.5d)]
+    [InlineData("100,00", null)]
+    [InlineData("1,000.00", null)]
+    [InlineData("-5", null)]
+    public void Typed_amounts_with_a_comma_are_refused(string text, double? expected) =>
+        Assert.Equal((decimal?)expected, StripeAmounts.TryParse(text, out var amount) ? amount : null);
 
     [Fact]
     public async Task Payment_posts_Stripes_fee_and_settles_when_its_money_is_available()
@@ -259,6 +278,51 @@ public class StripeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Stripe_timeout_is_tried_again_later_and_does_not_hold_up_the_queue()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.FailTransfers = new TaskCanceledException("HttpClient.Timeout elapsed."); // how HttpClient reports one
+
+        await RunOutbox();
+
+        var instruction = Assert.Single(await Outbox());
+        Assert.Equal((OutboxStatus.Pending, 1), (instruction.Status, instruction.Attempts));
+        Assert.True(instruction.NextAttemptAt > DateTimeOffset.UtcNow);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the bank sent it back after Stripe called it paid: no longer in transit
+    public async Task Return_Stripe_refuses_is_reported_and_tried_again_until_it_works(bool paidBefore)
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        await RunOutbox();
+        if (paidBefore)
+            await Deliver(StripeEvents.ConnectedPayout("payout.paid", M, "po1"));
+        _stripe.ConnectedPayouts["po1"] = (M, new ConnectedPayoutFacts("po_stripe_1", "failed"));
+        await Deliver(StripeEvents.ConnectedPayout("payout.failed", M, "po1"));
+        _stripe.FailReversals = new StripeRefusedException("The account's balance is too low.");
+        await RunOutbox();
+
+        for (var run = 0; run < 2; run++) // reported for as long as Stripe refuses
+        {
+            Assert.Contains((await Reconcile()).Differences, d => d.Contains("po1") && d.Contains("balance is too low"));
+            await RunOutbox();
+        }
+
+        _stripe.FailReversals = null;
+        await Reconcile();
+        await RunOutbox();
+
+        Assert.Equal(PayoutStatus.Failed, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        var report = await Reconcile();
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Fact]
     public async Task Payout_failed_at_the_bank_is_reversed_then_returned_to_the_merchant()
     {
         await StripeSale("pi_1", 10000, fee: 175);
@@ -448,6 +512,45 @@ public class StripeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Reconciliation_goes_on_when_Stripe_times_out()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        _stripe.FailEventListing[M] = new TaskCanceledException("HttpClient.Timeout elapsed.");
+
+        var report = await Reconcile();
+
+        Assert.Contains($"Replay of {M} failed", Assert.Single(report.Differences));
+        Assert.Contains(report.Actions, a => a.StartsWith("compared cash"));
+    }
+
+    [Fact]
+    public async Task Events_missed_in_a_long_outage_are_replayed_though_none_came_before_it()
+    {
+        await Reconcile(); // no events yet
+        _stripe.Charges["pi_missed"] = new ChargeFacts(10000, "eur", 175, "eur", DateTimeOffset.UtcNow);
+        _stripe.Events.Add((null, StripeEvents.Parse(StripeEvents.PaymentSucceeded("pi_missed", M, 10000))));
+        _stripe.Balance = new BalanceFacts(0, 9825);
+        _clock.Offset = TimeSpan.FromDays(3); // longer than FirstReplayWindow
+
+        var report = await Reconcile();
+
+        Assert.Equal(100m, (await _ledger.Run(s => s.GetPaymentAsync("pi_missed"))).Gross);
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Fact]
+    public async Task Reconciliation_reports_a_balance_that_is_not_the_sum_of_its_postings()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.RunDb(db => db.Database.ExecuteSqlRawAsync(
+            "UPDATE AccountBalances SET Balance = Balance - 7 WHERE Account LIKE 'merchant:%:available'"));
+
+        var report = await Reconcile();
+
+        Assert.Contains(":available", Assert.Single(report.Differences));
+    }
+
+    [Fact]
     public async Task Cash_compare_counts_a_transfer_whose_payout_is_still_being_retried()
     {
         await StripeSale("pi_1", 10000, fee: 175);
@@ -513,6 +616,13 @@ public class StripeIntegrationTests : IAsyncLifetime
     }
 
     // Helpers
+
+    /// <summary>The real time, moved on by <see cref="Offset"/>.</summary>
+    private sealed class ShiftedClock : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Offset;
+    }
 
     /// <summary>A Stripe payment delivered by webhook and settled; Stripe's balance holds what the platform kept.</summary>
     private async Task StripeSale(string paymentIntentId, long amount, long fee)

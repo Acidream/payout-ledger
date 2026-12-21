@@ -24,6 +24,10 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
         // wrote: the one-entry-per-operation checks make it a no-op, or a domain rule refuses it.
         for (var attempt = 1; ; attempt++)
         {
+            // Every unit reads afresh. A row left tracked by an earlier unit of the same scope (the settle
+            // and payout jobs run many) is stale, and a balance among them is no longer locked: deciding
+            // from it, and saving it, would undo what other units posted in between.
+            db.ChangeTracker.Clear();
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             try
             {
@@ -126,6 +130,19 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
 
     public async Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken) =>
         await db.JournalEntries.AsNoTracking().OrderBy(e => e.Sequence).ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyDictionary<Account, decimal>> SumPostingsAsync(CancellationToken cancellationToken) =>
+        await db.JournalEntries.AsNoTracking()
+            .SelectMany(e => e.Postings)
+            .GroupBy(p => p.Account)
+            .Select(g => new { Account = g.Key, Sum = g.Sum(p => p.Amount) })
+            .ToDictionaryAsync(a => a.Account, a => a.Sum, cancellationToken);
+
+    public async Task<decimal> SumPostingsAsync(Account account, CancellationToken cancellationToken) =>
+        await db.JournalEntries.AsNoTracking()
+            .SelectMany(e => e.Postings)
+            .Where(p => p.Account == account)
+            .SumAsync(p => p.Amount, cancellationToken);
 
     public async Task<IReadOnlyList<AccountBalance>> ListBalancesAsync(CancellationToken cancellationToken) =>
         (await db.AccountBalances.AsNoTracking().ToListAsync(cancellationToken))

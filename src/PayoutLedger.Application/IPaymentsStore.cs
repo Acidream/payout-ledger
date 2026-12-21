@@ -72,4 +72,10 @@ public interface IPaymentsStore
 
     Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken);
     Task<IReadOnlyList<AccountBalance>> ListBalancesAsync(CancellationToken cancellationToken);
+
+    /// <summary>What the journal's postings on each account add up to: what its balance should be.</summary>
+    Task<IReadOnlyDictionary<Account, decimal>> SumPostingsAsync(CancellationToken cancellationToken);
+
+    /// <summary>The same for one account. Exact only while the account's balance is locked, as every unit locks it before posting.</summary>
+    Task<decimal> SumPostingsAsync(Account account, CancellationToken cancellationToken);
 }

@@ -9,6 +9,9 @@ public sealed class NotFoundException(string message) : Exception(message);
 /// <summary>A merchant and what the platform owes them; negative when the merchant owes the platform.</summary>
 public sealed record MerchantBalances(Merchant Merchant, decimal Pending, decimal Available);
 
+/// <summary>An account whose stored balance is not what its postings add up to: a fault in the ledger itself.</summary>
+public sealed record BalanceMismatch(Account Account, decimal Balance, decimal Postings);
+
 /// <summary>
 /// The use cases. Each one runs in a single transaction and is safe to call again with the same
 /// id, because webhooks and jobs get retried; called again with the same id but other data, it is
@@ -87,13 +90,28 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
     public Task SettleAsync(string paymentId, CancellationToken cancellationToken = default) =>
         ChangeAsync(ct => RequireAsync(store.FindPaymentAsync, paymentId, ct), payment => payment.Settle(), cancellationToken);
 
-    /// <summary>Settles every payment whose money the processor has made available by now. Returns how many.</summary>
+    /// <summary>
+    /// Settles every payment whose money the processor has made available by now. Returns how many.
+    /// One that fails does not hold up the others: their errors are thrown together at the end.
+    /// </summary>
     public async Task<int> SettleDuePaymentsAsync(CancellationToken cancellationToken = default)
     {
         var due = await store.ListPaymentsDueToSettleAsync(clock.GetUtcNow(), cancellationToken);
+        var errors = new List<Exception>();
         foreach (var paymentId in due)
-            await SettleAsync(paymentId.Value, cancellationToken);
-        return due.Count;
+        {
+            try
+            {
+                await SettleAsync(paymentId.Value, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                errors.Add(new InvalidOperationException($"Settling {paymentId} failed: {ex.Message}", ex));
+            }
+        }
+        return errors.Count == 0
+            ? due.Count
+            : throw new AggregateException($"{errors.Count} of {due.Count} payments due could not be settled.", errors);
     }
 
     // Payouts
@@ -147,7 +165,7 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
                 if (await CreatePayoutAsync($"po_{merchant.Id}_{day:yyyyMMdd}", merchant.ExternalId.Value, cancellationToken) is { } payout)
                     payouts.Add(payout);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 errors.Add(new InvalidOperationException($"Payout to {merchant.ExternalId} failed: {ex.Message}", ex));
             }
@@ -279,6 +297,33 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
     /// <summary>All balances sum to zero. Always true if every entry balanced; a cheap sanity check.</summary>
     public async Task<bool> IsLedgerInBalanceAsync(CancellationToken cancellationToken = default) =>
         (await store.ListBalancesAsync(cancellationToken)).Sum(b => b.Balance) == 0;
+
+    /// <summary>
+    /// Accounts whose stored balance is not the sum of their postings; none unless the ledger has a
+    /// bug or was changed by hand. The first look takes no lock, so what it finds may only be a unit
+    /// committing in between: each is looked at again with its balance locked.
+    /// </summary>
+    public async Task<IReadOnlyList<BalanceMismatch>> FindBalanceMismatchesAsync(CancellationToken cancellationToken = default)
+    {
+        var balances = (await store.ListBalancesAsync(cancellationToken)).ToDictionary(b => b.Account, b => b.Balance);
+        var sums = await store.SumPostingsAsync(cancellationToken);
+        var suspects = balances.Keys.Union(sums.Keys)
+            .Where(a => balances.GetValueOrDefault(a) != sums.GetValueOrDefault(a))
+            .OrderBy(a => a.Code, StringComparer.Ordinal);
+
+        var mismatches = new List<BalanceMismatch>();
+        foreach (var account in suspects)
+        {
+            var found = await store.InTransactionAsync(async ct =>
+            {
+                var balance = await store.LockBalanceAsync(account, ct);
+                return new BalanceMismatch(account, balance.Balance, await store.SumPostingsAsync(account, ct));
+            }, cancellationToken);
+            if (found.Balance != found.Postings)
+                mismatches.Add(found);
+        }
+        return mismatches;
+    }
 
     private async Task<decimal> ReadOwedToMerchantAsync(Account account, CancellationToken cancellationToken) =>
         Accounts.OwedToMerchant(await store.ReadBalanceAsync(account, cancellationToken));

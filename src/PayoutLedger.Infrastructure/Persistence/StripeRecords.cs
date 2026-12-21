@@ -38,6 +38,6 @@ public sealed class StripeEventCursor
     /// <summary>"platform", or a connected account id.</summary>
     public string Account { get; private set; }
 
-    /// <summary>When the newest event read so far was created.</summary>
+    /// <summary>When the newest event read so far was created; before any was read, where the first replay started.</summary>
     public DateTimeOffset? ReadUpTo { get; set; }
 }

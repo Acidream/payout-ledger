@@ -90,7 +90,7 @@ Stripe retries any delivery that doesn't get a 2xx response, for up to 3 days, a
 | `NotFoundException`: something the event refers to isn't known yet | 500 | Stripe retries later, after the event it depends on has arrived. |
 | `DomainException`: a business rule refuses it, or `StripeRefusedException`: Stripe refuses a request the handler makes | 200, and the event goes in `StripeEventIssues` | A retry would never succeed. Reconciliation retries it after the cause is fixed. |
 | Event type not handled | 200 | |
-| Bad signature | 400 | |
+| Missing or bad signature | 400 | |
 
 `StripeEventIssues`: event id (unique), type, reason, payload, received time, resolved time.
 
@@ -133,11 +133,12 @@ Stripe's fees on the platform are posted to a new account, `platform:processor_f
 
 Runs as an hourly job, and as a command:
 
-1. **Replay missed events.** Read Stripe's Events API from the last stored cursor (Stripe keeps 30 days of events) and run each event through the same handlers as the webhooks. Events already posted do nothing. An event about something not known yet stops the account's replay there, to keep events in order, unless it happened more than an hour ago (`ParkWaitingEventsAfter`): then it is kept in `StripeEventIssues` and the replay goes on past it.
-2. **Requeue given-up instructions.** Outbox instructions that stopped retrying are set to pending again; the worker looks for what an earlier attempt made before making it.
+1. **Replay missed events.** Read Stripe's Events API from the last stored cursor, which is saved on an account's first run even if it has no events yet (Stripe keeps 30 days of events), and run each event through the same handlers as the webhooks. Events already posted do nothing. An event about something not known yet stops the account's replay there, to keep events in order, unless it happened more than an hour ago (`ParkWaitingEventsAfter`): then it is kept in `StripeEventIssues` and the replay goes on past it.
+2. **Requeue given-up instructions.** Outbox instructions that stopped retrying are set to pending again; the worker looks for what an earlier attempt made before making it. A `Return` Stripe refused is reported as a difference and requeued too, every run until it works: the money is still on the merchant's Stripe balance, and no other step would notice.
 3. **Resolve stuck payouts.** For each payout in transit for more than 3 days, fetch the Transfer and Payout from Stripe and confirm or fail the payout to match. Payouts in transit for less are left to the webhooks and the outbox.
 4. **Retry recorded issues.** Run unresolved `StripeEventIssues` through their handlers again, and mark them resolved once they post. Refunds are among them, as `charge.refunded` is always refused.
-5. **Compare** ledger cash against the platform's Stripe balance (available + pending), less what Stripe shows as transferred, and not reversed, for payouts the ledger has in transit.
+5. **Check** every stored balance against the sum of its postings, and report any that differs.
+6. **Compare** ledger cash against the platform's Stripe balance (available + pending), less what Stripe shows as transferred, and not reversed, for payouts the ledger has in transit.
 
 Each step, and each account's replay, runs on its own: one that fails is reported and the run goes on with the next.
 

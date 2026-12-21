@@ -30,7 +30,7 @@ dotnet run --project samples/PayoutLedger.Demo
 dotnet test
 ```
 
-The demo drops and recreates the `PayoutLedger` database on `(localdb)\MSSQLLocalDB` each run; each integration test creates its own database and drops it afterwards. To use another SQL Server, set `PAYOUT_LEDGER_DB` (demo) or `PAYOUT_LEDGER_TEST_DB` (tests) to a connection string.
+The demo drops and recreates the `PayoutLedger` database on `(localdb)\MSSQLLocalDB` each run; each integration test creates its own database and drops it afterwards. To use another SQL Server, set `PAYOUT_LEDGER_DEMO_DB` (demo; its database is dropped, so never the web host's) or `PAYOUT_LEDGER_TEST_DB` (tests) to a connection string.
 
 ## Rules
 
@@ -74,7 +74,7 @@ The design, and why, is in [`docs/stripe-integration.md`](docs/stripe-integratio
 | `account.updated` (connected account) | `PayoutsEnabled`, read again from Stripe |
 | `charge.refunded` | refused and kept as an issue: refunds are not in this sample |
 
-Webhooks answer 400 for a bad signature, 500 when the event refers to something not known yet (Stripe retries), and 200 otherwise; an event the ledger refuses, or whose request to Stripe Stripe refuses, is kept in `StripeEventIssues`. Reconciliation (hourly, or `reconcile`) replays events the webhooks missed, settles stuck payouts by what Stripe did, retries refused events, and reports any cash difference it cannot explain. It never posts a guess. An event that still waits for something an hour after it happened is kept as an issue, so replay goes on past it; a step that fails is reported and the run goes on with the next.
+Webhooks answer 400 for a missing or bad signature, 500 when the event refers to something not known yet (Stripe retries), and 200 otherwise; an event the ledger refuses, or whose request to Stripe Stripe refuses, is kept in `StripeEventIssues`. Reconciliation (hourly, or `reconcile`) replays events the webhooks missed, settles stuck payouts by what Stripe did, retries refused events, and reports any balance that is not the sum of its postings and any cash difference it cannot explain. A returned payout whose transfer Stripe refuses to take back is reported and tried again each run. It never posts a guess. An event that still waits for something an hour after it happened is kept as an issue, so replay goes on past it; a step that fails is reported and the run goes on with the next.
 
 `/merchants`, `/merchants/{id}/payouts` and `/reconcile` answer requests from this machine only, as the sample has no sign-in; the webhooks are open, checked by Stripe's signature.
 

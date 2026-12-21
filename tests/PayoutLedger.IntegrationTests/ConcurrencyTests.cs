@@ -110,24 +110,49 @@ public class ConcurrencyTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Confirm_and_fail_of_one_payout_at_once_only_one_wins()
+    public async Task Confirm_and_fail_of_one_payout_at_once_return_the_money_once()
     {
-        // Guarded by the payout's version: both read "in transit"; the second to save must lose,
-        // or the money would be both paid out and given back to the merchant.
+        // Guarded by the payout's version: both read "in transit", and the second to save runs again on
+        // what the first left. Fail first: confirming is refused. Confirm first: the payout is returned
+        // after it was paid. Either way it ends failed, with the money back once.
         await Sale("p1", 100m);
         await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
 
         var errors = await AtOnce(s => s.ConfirmPayoutAsync("po1"), s => s.FailPayoutAsync("po1"));
 
-        Assert.Single(errors, e => e is null);
-        Assert.IsType<DomainException>(Assert.Single(errors, e => e is not null));
+        var confirmed = errors[0] is null;
+        if (!confirmed)
+            Assert.IsType<DomainException>(errors[0]);
+        Assert.Null(errors[1]);
 
         var payout = await _ledger.Run(s => s.GetPayoutAsync("po1"));
+        Assert.Equal(PayoutStatus.Failed, payout.Status);
         var sources = await JournalSources();
-        Assert.Equal(payout.Status == PayoutStatus.Paid, sources.Contains((OperationType.PayoutPaid, payout.Id)));
-        Assert.Equal(payout.Status == PayoutStatus.Failed, sources.Contains((OperationType.PayoutFailed, payout.Id)));
-        Assert.Equal(payout.Status == PayoutStatus.Paid ? 0m : 96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
-        Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
+        Assert.Equal(confirmed, sources.Contains((OperationType.PayoutPaid, payout.Id)));
+        Assert.Equal(confirmed, sources.Contains((OperationType.PayoutReturned, payout.Id)));
+        Assert.Equal(!confirmed, sources.Contains((OperationType.PayoutFailed, payout.Id)));
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        Assert.Equal(100m, await _ledger.Run(s => s.GetLedgerBalanceAsync(Accounts.Cash)));
+        Assert.Empty(await _ledger.Run(s => s.FindBalanceMismatchesAsync()));
+    }
+
+    [Fact]
+    public async Task Units_of_one_scope_see_what_others_posted_in_between()
+    {
+        // The settle and payout jobs run many units in one scope. Each must lock and read the balance
+        // again: one kept from the unit before would overwrite the chargeback.
+        await _ledger.Run(s => s.RecordCaptureAsync("p1", M, 100m));
+        await _ledger.Run(s => s.RecordCaptureAsync("p2", M, 100m));
+
+        await _ledger.Run(async job =>
+        {
+            await job.SettleAsync("p1");
+            await _ledger.Run(webhook => webhook.OpenChargebackAsync("cb1", "p1", 100m));
+            await job.SettleAsync("p2");
+        });
+
+        Assert.Equal(2 * 96.80m - 115m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        Assert.Empty(await _ledger.Run(s => s.FindBalanceMismatchesAsync()));
     }
 
     [Fact]

@@ -8,7 +8,7 @@ namespace PayoutLedger.Stripe;
 /// One webhook delivery, apart from HTTP. Stripe retries every delivery not answered with a 2xx,
 /// for up to 3 days, so the answer says whether a retry could help:
 /// <list type="bullet">
-/// <item>400: the signature does not match: not from Stripe.</item>
+/// <item>400: the signature is missing or does not match: not from Stripe.</item>
 /// <item>200: handled, ignored, or refused by a rule or by Stripe (kept as an issue, as a retry never succeeds).</item>
 /// <item>500: it refers to something not known yet, e.g. a dispute before its payment: Stripe retries later.</item>
 /// </list>
@@ -17,6 +17,12 @@ public sealed class StripeWebhook(StripeEventProcessor processor, ILogger<Stripe
 {
     public async Task<int> ReceiveAsync(string payload, string? signatureHeader, string secret, CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(signatureHeader)) // Stripe.net expects one
+        {
+            logger.LogWarning("Stripe webhook refused: no signature");
+            return 400;
+        }
+
         Event stripeEvent;
         try
         {

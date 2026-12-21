@@ -51,11 +51,12 @@ public sealed class PayoutInstructionRunner(
         catch (Exception ex) when (ex is StripeRefusedException or DomainException)
         {
             // A Return: Stripe would not take back the transfer, or the ledger refused the failure. The
-            // payout stays as it is in the ledger, and reconciliation reports it until a person looks.
+            // payout stays as it is in the ledger; reconciliation reports it and tries it again each run.
             logger.LogError("Payout instruction {Kind} {PayoutId} failed for good: {Error}", instruction.Kind, instruction.PayoutId, ex.Message);
             instruction.Fail(ex.Message, clock.GetUtcNow());
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // Not "ex is not OperationCanceledException": an HTTP timeout is one too, and is only temporary.
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Payout instruction {Kind} {PayoutId} will be tried again", instruction.Kind, instruction.PayoutId);
             instruction.RetryLater(ex.Message, clock.GetUtcNow(), MaxAttempts);

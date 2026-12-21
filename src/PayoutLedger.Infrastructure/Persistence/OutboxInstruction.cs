@@ -7,7 +7,10 @@ public enum OutboxStatus
     /// <summary>Waiting to be carried out, now or at <see cref="OutboxInstruction.NextAttemptAt"/>.</summary>
     Pending,
     Done,
-    /// <summary>The processor refused it for good; the payout was failed instead.</summary>
+    /// <summary>
+    /// The processor refused it. A Send is over: the payout was failed instead. A Return leaves the
+    /// money on the merchant's side: reconciliation reports it and tries it again.
+    /// </summary>
     Failed,
     /// <summary>Temporary errors went on too long; reconciliation looks at it again.</summary>
     GaveUp,
@@ -51,6 +54,6 @@ public sealed class OutboxInstruction
             NextAttemptAt = now + TimeSpan.FromSeconds(5 * Math.Pow(2, Attempts));
     }
 
-    /// <summary>Puts an instruction that gave up back in the queue.</summary>
-    public void Requeue(DateTimeOffset now) => (Status, Attempts, NextAttemptAt) = (OutboxStatus.Pending, 0, now);
+    /// <summary>Puts an instruction that gave up, or a refused Return, back in the queue.</summary>
+    public void Requeue(DateTimeOffset now) => (Status, Attempts, NextAttemptAt, CompletedAt) = (OutboxStatus.Pending, 0, now, null);
 }

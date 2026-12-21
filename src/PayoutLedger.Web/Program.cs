@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net;
 using PayoutLedger.Application;
 using PayoutLedger.Infrastructure;
@@ -8,6 +7,10 @@ using PayoutLedger.Stripe;
 //   dotnet run --project src/PayoutLedger.Web                    the web host: webhooks, endpoints, jobs
 //   dotnet run --project src/PayoutLedger.Web -- <command> ...   one command, then exit (see Commands below)
 var command = args.FirstOrDefault() is { } first && Commands.Names.Contains(first) ? first : null;
+
+// Settings for the host look like --urls=..., /urls ... or urls=...; any other word is a mistyped command.
+if (command is null && args.FirstOrDefault() is { } word && !word.StartsWith('-') && !word.StartsWith('/') && !word.Contains('='))
+    return Commands.ShowUsage();
 
 // Settings: appsettings.json, then user-secrets (development), then environment variables, e.g. Stripe__SecretKey.
 var builder = WebApplication.CreateBuilder(command is null ? args : []);
@@ -89,9 +92,14 @@ internal static class Commands
                 Console.WriteLine($"Merchant {merchant.ExternalId} registered, payouts {(merchant.PayoutsEnabled ? "enabled" : "not enabled yet: account.updated will enable them")}.");
                 return 0;
 
-            case ["pay", var merchantId, var amount, .. var card]:
+            case ["pay", var merchantId, var amountText, .. var card]:
+                if (!StripeAmounts.TryParse(amountText, out var amount))
+                {
+                    Console.Error.WriteLine($"'{amountText}' is not an amount: write it like 100.00, without commas.");
+                    return 2;
+                }
                 var paymentId = await provider.GetRequiredService<StripeCommands>()
-                    .TakeTestPaymentAsync(merchantId, decimal.Parse(amount, CultureInfo.InvariantCulture), default,
+                    .TakeTestPaymentAsync(merchantId, amount, default,
                         card is [var paymentMethod] ? paymentMethod : "pm_card_bypassPending");
                 Console.WriteLine($"PaymentIntent {paymentId} confirmed; the ledger records it when payment_intent.succeeded arrives.");
                 return 0;
@@ -122,8 +130,13 @@ internal static class Commands
                 return 0;
 
             default:
-                Console.Error.WriteLine("Usage: onboard | pay <acct_…> <amount> [pm_card_…] | payout <acct_…> | settle | outbox | reconcile | merchants");
-                return 2;
+                return ShowUsage();
         }
+    }
+
+    public static int ShowUsage()
+    {
+        Console.Error.WriteLine("Usage: onboard | pay <acct_…> <amount> [pm_card_…] | payout <acct_…> | settle | outbox | reconcile | merchants");
+        return 2;
     }
 }

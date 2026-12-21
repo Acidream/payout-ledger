@@ -3,8 +3,9 @@ using PayoutLedger.Application;
 using PayoutLedger.Infrastructure;
 
 const string Merchant = "acme";
-// LocalDB by default; set PAYOUT_LEDGER_DB to use another SQL Server.
-var connectionString = Environment.GetEnvironmentVariable("PAYOUT_LEDGER_DB")
+// LocalDB by default; set PAYOUT_LEDGER_DEMO_DB to use another SQL Server. Not the web host's
+// PAYOUT_LEDGER_DB: the demo drops its database, and must never drop the one the host keeps its ledger in.
+var connectionString = Environment.GetEnvironmentVariable("PAYOUT_LEDGER_DEMO_DB")
     ?? PayoutLedger.Infrastructure.DependencyInjection.LocalDbConnectionString;
 
 // Composition root: the only place that knows all the layers.
