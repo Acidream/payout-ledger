@@ -49,11 +49,15 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
         }
     }
 
-    private static bool IsLostRace(Exception ex) =>
-        ex is DbUpdateConcurrencyException // a versioned row changed since this unit read it
-        || (ex as SqlException ?? ex.InnerException as SqlException)?.Number is
-            1205 // chosen as deadlock victim
-            or 2601 or 2627; // duplicate key in a unique index / primary key
+    /// <summary>Looks at every inner exception: EF Core wraps an error once in a query, and twice in a save.</summary>
+    private static bool IsLostRace(Exception? ex) =>
+        ex is not null && (ex
+            is DbUpdateConcurrencyException // a versioned row changed since this unit read it
+            or SqlException
+            {
+                Number: 1205 // chosen as deadlock victim
+                    or 2601 or 2627 // duplicate key in a unique index / primary key
+            } || IsLostRace(ex.InnerException));
 
     public Task<Merchant?> FindMerchantAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Merchants.SingleOrDefaultAsync(m => m.ExternalId == externalId, cancellationToken);
@@ -70,6 +74,9 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
     public Task<Chargeback?> FindChargebackAsync(ExternalId externalId, CancellationToken cancellationToken) =>
         db.Chargebacks.SingleOrDefaultAsync(c => c.ExternalId == externalId, cancellationToken);
 
+    public Task<Adjustment?> FindAdjustmentAsync(ExternalId externalId, CancellationToken cancellationToken) =>
+        db.Adjustments.SingleOrDefaultAsync(a => a.ExternalId == externalId, cancellationToken);
+
     public Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken) =>
         db.Payments.FindAsync([id], cancellationToken).AsTask();
 
@@ -78,7 +85,8 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
             e.OperationType == source.OperationType
             && e.PaymentId == source.PaymentId
             && e.PayoutId == source.PayoutId
-            && e.ChargebackId == source.ChargebackId, cancellationToken);
+            && e.ChargebackId == source.ChargebackId
+            && e.AdjustmentId == source.AdjustmentId, cancellationToken);
 
     // UPDLOCK: no other unit can lock (and so update) the row until this transaction ends.
     // HOLDLOCK: the same for a row that does not exist yet, so two units cannot both create it.
@@ -110,6 +118,7 @@ internal sealed class EfPaymentsStore(PaymentsDbContext db) : IPaymentsStore
     public void Add(Payment payment) => db.Payments.Add(payment);
     public void Add(Payout payout) => db.Payouts.Add(payout);
     public void Add(Chargeback chargeback) => db.Chargebacks.Add(chargeback);
+    public void Add(Adjustment adjustment) => db.Adjustments.Add(adjustment);
     public void Add(JournalEntry entry) => db.JournalEntries.Add(entry);
 
     public async Task<IReadOnlyList<Merchant>> ListMerchantsAsync(CancellationToken cancellationToken) =>

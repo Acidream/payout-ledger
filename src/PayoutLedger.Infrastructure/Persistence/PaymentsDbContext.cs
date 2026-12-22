@@ -13,6 +13,7 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
     public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<Payout> Payouts => Set<Payout>();
     public DbSet<Chargeback> Chargebacks => Set<Chargeback>();
+    public DbSet<Adjustment> Adjustments => Set<Adjustment>();
     public DbSet<JournalEntry> JournalEntries => Set<JournalEntry>();
     public DbSet<AccountBalance> AccountBalances => Set<AccountBalance>();
     public DbSet<OutboxInstruction> OutboxInstructions => Set<OutboxInstruction>();
@@ -22,10 +23,17 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         configurationBuilder.Properties<Account>().HaveConversion<AccountConverter>().HaveMaxLength(200);
-        configurationBuilder.Properties<ExternalId>().HaveConversion<ExternalIdConverter>().HaveMaxLength(ExternalId.MaxLength);
+        configurationBuilder.Properties<ExternalId>().HaveConversion<ExternalIdConverter>().HaveMaxLength(ExternalId.MaxLength)
+            .UseCollation(IdCollation);
         // Money is exact: the domain refuses amounts with more places than the column keeps.
         configurationBuilder.Properties<decimal>().HavePrecision(19, Money.Places);
     }
+
+    /// <summary>
+    /// For columns that hold ids from outside: compares them character by character, as Stripe and the
+    /// code do. SQL Server's usual collations take pi_aB and pi_Ab for the same id.
+    /// </summary>
+    private const string IdCollation = "Latin1_General_100_BIN2";
 
     /// <summary>
     /// Shadow <c>rowversion</c> column on the rows that are read without a lock. SQL Server changes
@@ -70,6 +78,13 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
             chargeback.HasOne<Merchant>().WithMany().HasForeignKey(c => c.MerchantId).OnDelete(DeleteBehavior.NoAction);
         });
 
+        // No version: an adjustment is never changed.
+        modelBuilder.Entity<Adjustment>(adjustment =>
+        {
+            HasIds(adjustment, "AdjustmentIds");
+            adjustment.Property(a => a.Reason).HasMaxLength(Adjustment.MaxReasonLength);
+        });
+
         modelBuilder.Entity<JournalEntry>(entry =>
         {
             entry.HasKey(e => e.Sequence);
@@ -82,8 +97,8 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
             // Each operation is posted once per row: the database, not only the code, refuses a
             // second entry, so a retried webhook or job cannot post twice. Unfiltered on purpose:
             // a SQL Server unique index counts NULLs as equal, which is what makes (Capture, 5,
-            // NULL, NULL) unique. EF Core would otherwise filter out every row with a NULL.
-            entry.HasIndex(e => new { e.OperationType, e.PaymentId, e.PayoutId, e.ChargebackId }).IsUnique()
+            // NULL, NULL, NULL) unique. EF Core would otherwise filter out every row with a NULL.
+            entry.HasIndex(e => new { e.OperationType, e.PaymentId, e.PayoutId, e.ChargebackId, e.AdjustmentId }).IsUnique()
                 .HasFilter(null)
                 .HasDatabaseName("UX_JournalEntries_Source");
             // Each operation names exactly the rows it is for; without this, an entry missing its id
@@ -94,6 +109,7 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
             entry.HasOne<Payment>().WithMany().HasForeignKey(e => e.PaymentId).OnDelete(DeleteBehavior.NoAction);
             entry.HasOne<Payout>().WithMany().HasForeignKey(e => e.PayoutId).OnDelete(DeleteBehavior.NoAction);
             entry.HasOne<Chargeback>().WithMany().HasForeignKey(e => e.ChargebackId).OnDelete(DeleteBehavior.NoAction);
+            entry.HasOne<Adjustment>().WithMany().HasForeignKey(e => e.AdjustmentId).OnDelete(DeleteBehavior.NoAction);
             entry.OwnsMany(e => e.Postings, posting =>
             {
                 posting.ToTable("Postings");
@@ -126,29 +142,29 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
             outbox.ToTable("Outbox");
             outbox.Property(o => o.Kind).HasConversion<string>().HasMaxLength(20);
             outbox.Property(o => o.Status).HasConversion<string>().HasMaxLength(20);
-            outbox.Property(o => o.PayoutId).HasMaxLength(ExternalId.MaxLength);
-            outbox.Property(o => o.MerchantId).HasMaxLength(ExternalId.MaxLength);
+            outbox.Property(o => o.PayoutId).HasMaxLength(ExternalId.MaxLength).UseCollation(IdCollation);
+            outbox.Property(o => o.MerchantId).HasMaxLength(ExternalId.MaxLength).UseCollation(IdCollation);
             outbox.HasIndex(o => new { o.Kind, o.PayoutId }).IsUnique();
             outbox.HasIndex(o => new { o.Status, o.NextAttemptAt }); // the worker's query
         });
 
         modelBuilder.Entity<StripeEventIssue>(issue =>
         {
-            issue.Property(i => i.EventId).HasMaxLength(255);
+            issue.Property(i => i.EventId).HasMaxLength(255).UseCollation(IdCollation);
             issue.HasIndex(i => i.EventId).IsUnique();
             issue.Property(i => i.Type).HasMaxLength(100);
-            issue.Property(i => i.Account).HasMaxLength(ExternalId.MaxLength);
+            issue.Property(i => i.Account).HasMaxLength(ExternalId.MaxLength).UseCollation(IdCollation);
         });
 
         modelBuilder.Entity<StripeEventCursor>(cursor =>
         {
             cursor.HasKey(c => c.Account);
-            cursor.Property(c => c.Account).HasMaxLength(ExternalId.MaxLength);
+            cursor.Property(c => c.Account).HasMaxLength(ExternalId.MaxLength).UseCollation(IdCollation);
         });
     }
 
     /// <summary>
-    /// Which of PaymentId, PayoutId and ChargebackId each operation sets, the others staying null:
+    /// Which of PaymentId, PayoutId, ChargebackId and AdjustmentId each operation sets, the others staying null:
     /// written from <see cref="EntrySource.RowsNamedBy"/>, one clause per set of rows.
     /// </summary>
     private static readonly string EntrySourceCheck = string.Join(" OR ",
@@ -158,7 +174,8 @@ public sealed class PaymentsDbContext(DbContextOptions<PaymentsDbContext> option
         $"([OperationTypeId] IN ({string.Join(", ", operations.Select(t => (int)t))})"
         + $" AND [PaymentId] IS {(named.HasFlag(SourceRows.Payment) ? "NOT " : "")}NULL"
         + $" AND [PayoutId] IS {(named.HasFlag(SourceRows.Payout) ? "NOT " : "")}NULL"
-        + $" AND [ChargebackId] IS {(named.HasFlag(SourceRows.Chargeback) ? "NOT " : "")}NULL)";
+        + $" AND [ChargebackId] IS {(named.HasFlag(SourceRows.Chargeback) ? "NOT " : "")}NULL"
+        + $" AND [AdjustmentId] IS {(named.HasFlag(SourceRows.Adjustment) ? "NOT " : "")}NULL)";
 
     /// <summary>
     /// A numeric primary key from a HiLo sequence, so EF Core assigns it on Add, before the save,

@@ -11,7 +11,7 @@ namespace PayoutLedger.Stripe;
 /// <summary>
 /// Carries out the outbox's <see cref="PayoutInstruction"/>s at Stripe, after the units that wrote
 /// them have committed. Running an instruction again, after a crash or a temporary error, does not
-/// move money twice: every call takes the payout's id as its idempotency key, and as Stripe forgets
+/// move money twice: every call has an idempotency key made from the payout's id, and as Stripe forgets
 /// those after 24 hours while an instruction can be tried again later than that (requeued by
 /// reconciliation), the runner also looks for what Stripe made before making it.
 /// </summary>
@@ -50,7 +50,7 @@ public sealed class PayoutInstructionRunner(
         }
         catch (Exception ex) when (ex is StripeRefusedException or DomainException)
         {
-            // A Return: Stripe would not take back the transfer, or the ledger refused the failure. The
+            // Stripe would not take back a Return's transfer, or not even answer what became of a Send. The
             // payout stays as it is in the ledger; reconciliation reports it and tries it again each run.
             logger.LogError("Payout instruction {Kind} {PayoutId} failed for good: {Error}", instruction.Kind, instruction.PayoutId, ex.Message);
             instruction.Fail(ex.Message, clock.GetUtcNow());
@@ -89,7 +89,15 @@ public sealed class PayoutInstructionRunner(
             return;
         }
 
-        if (await stripe.FindTransferAsync(instruction.PayoutId, cancellationToken) is null)
+        var transfer = await stripe.FindTransferAsync(instruction.PayoutId, cancellationToken);
+        if (transfer is not null && (transfer.Destination != instruction.MerchantId || transfer.Amount != amount))
+        {
+            // Made under the same id for another payout, say by a ledger whose database is gone. This
+            // payout's money has not moved, and that transfer is not its to pay out or to take back.
+            await FailInLedgerAsync(instruction, $"Stripe has another payout's transfer under this id: {transfer.Id} of {transfer.Amount} to {transfer.Destination}.", cancellationToken);
+            return;
+        }
+        if (transfer is null)
         {
             try
             {
@@ -104,22 +112,29 @@ public sealed class PayoutInstructionRunner(
 
         if (await stripe.FindConnectedPayoutAsync(instruction.MerchantId, instruction.PayoutId, instruction.CreatedAt, cancellationToken) is null)
         {
+            if (transfer is { IsReversed: true })
+            {
+                // Taken back after an earlier attempt, by this runner or by hand in Stripe's dashboard.
+                await FailInLedgerAsync(instruction, "Its transfer was taken back, and no payout was made from it.", cancellationToken);
+                return;
+            }
+
             try
             {
-                await stripe.CreateConnectedPayoutAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, cancellationToken);
+                await stripe.CreateConnectedPayoutAsync(instruction.PayoutId, instruction.MerchantId, amount, options.Currency, instruction.RequestKey, cancellationToken);
             }
             catch (StripeRefusedException ex)
             {
                 // The money reached the merchant's Stripe balance but cannot leave it: take it back first.
                 try
                 {
-                    await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
+                    await stripe.ReverseTransferAsync(instruction.PayoutId, instruction.RequestKey, cancellationToken);
                 }
                 catch (StripeRefusedException reversal)
                 {
                     // The money stays on the merchant's Stripe balance. Failing the payout in the ledger
                     // would return it to their available balance and the next run would send it again,
-                    // so the payout stays in transit and reconciliation reports it.
+                    // so the payout stays in transit, and reconciliation reports it and tries it again.
                     var error = $"Payout refused: {ex.Message}; taking the transfer back refused too: {reversal.Message}";
                     logger.LogError("Payout {PayoutId} is stuck on the merchant's Stripe balance: {Error}", instruction.PayoutId, error);
                     instruction.Fail(error, clock.GetUtcNow());
@@ -136,7 +151,7 @@ public sealed class PayoutInstructionRunner(
     /// <summary>The payout failed at the bank: take the transfer back, then return the money in the ledger.</summary>
     private async Task ReturnAsync(OutboxInstruction instruction, CancellationToken cancellationToken)
     {
-        await stripe.ReverseTransferAsync(instruction.PayoutId, cancellationToken);
+        await stripe.ReverseTransferAsync(instruction.PayoutId, instruction.RequestKey, cancellationToken);
         await FailPayoutAsync(instruction.PayoutId, cancellationToken);
         instruction.Complete(clock.GetUtcNow());
     }

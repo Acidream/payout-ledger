@@ -1,5 +1,6 @@
 using System.Net;
 using PayoutLedger.Application;
+using PayoutLedger.Domain;
 using PayoutLedger.Infrastructure;
 using PayoutLedger.Stripe;
 
@@ -42,7 +43,22 @@ app.MapPost("/stripe/connect-webhooks", (HttpRequest request, StripeWebhook webh
 var local = app.MapGroup("").AddEndpointFilter(async (context, next) =>
     context.HttpContext.Connection.RemoteIpAddress is { } address && IPAddress.IsLoopback(address)
         ? await next(context)
-        : Results.StatusCode(StatusCodes.Status403Forbidden));
+        : Results.StatusCode(StatusCodes.Status403Forbidden))
+    .AddEndpointFilter(async (context, next) =>
+    {
+        try
+        {
+            return await next(context);
+        }
+        catch (NotFoundException ex)
+        {
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status404NotFound);
+        }
+        catch (DomainException ex)
+        {
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+    });
 
 local.MapGet("/merchants", async (PaymentsService payments, CancellationToken ct) =>
     (await payments.GetMerchantBalancesAsync(ct)).Select(b => new
@@ -78,9 +94,23 @@ static async Task<IResult> ReceiveAsync(HttpRequest request, StripeWebhook webho
 /// <summary>The commands of the test-mode sample, each run once in a scope of its own.</summary>
 internal static class Commands
 {
-    public static readonly HashSet<string> Names = ["onboard", "pay", "payout", "settle", "outbox", "reconcile", "merchants"];
+    public static readonly HashSet<string> Names = ["onboard", "pay", "payout", "settle", "outbox", "reconcile", "merchants", "adjust"];
 
+    /// <summary>Returns the exit code: 0 done, 1 refused (or reconciliation left differences), 2 mistyped.</summary>
     public static async Task<int> RunAsync(IServiceProvider services, string[] args)
+    {
+        try
+        {
+            return await RunCommandAsync(services, args);
+        }
+        catch (Exception ex) when (ex is NotFoundException or DomainException or StripeRefusedException)
+        {
+            Console.Error.WriteLine(ex.Message); // what was typed cannot be done: no stack trace
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunCommandAsync(IServiceProvider services, string[] args)
     {
         await using var scope = services.CreateAsyncScope();
         var provider = scope.ServiceProvider;
@@ -93,11 +123,8 @@ internal static class Commands
                 return 0;
 
             case ["pay", var merchantId, var amountText, .. var card]:
-                if (!StripeAmounts.TryParse(amountText, out var amount))
-                {
-                    Console.Error.WriteLine($"'{amountText}' is not an amount: write it like 100.00, without commas.");
+                if (!TryReadAmount(amountText, out var amount))
                     return 2;
-                }
                 var paymentId = await provider.GetRequiredService<StripeCommands>()
                     .TakeTestPaymentAsync(merchantId, amount, default,
                         card is [var paymentMethod] ? paymentMethod : "pm_card_bypassPending");
@@ -129,14 +156,29 @@ internal static class Commands
                     Console.WriteLine($"{m.ExternalId}  payouts {(m.PayoutsEnabled ? "on " : "off")}  pending {pending:0.00}  available {available:0.00}");
                 return 0;
 
+            case ["adjust", var adjustmentId, var debit, var credit, var adjustedText, var reason]:
+                if (!TryReadAmount(adjustedText, out var adjusted))
+                    return 2;
+                var adjustment = await payments.RecordAdjustmentAsync(adjustmentId, debit, credit, adjusted, reason);
+                Console.WriteLine($"Adjustment {adjustment.ExternalId} posted: debit {adjustment.Debit}, credit {adjustment.Credit}, {adjustment.Amount:0.00##}.");
+                return 0;
+
             default:
                 return ShowUsage();
         }
     }
 
+    private static bool TryReadAmount(string text, out decimal amount)
+    {
+        if (StripeAmounts.TryParse(text, out amount))
+            return true;
+        Console.Error.WriteLine($"'{text}' is not an amount: write it like 100.00, without commas.");
+        return false;
+    }
+
     public static int ShowUsage()
     {
-        Console.Error.WriteLine("Usage: onboard | pay <acct_…> <amount> [pm_card_…] | payout <acct_…> | settle | outbox | reconcile | merchants");
+        Console.Error.WriteLine("Usage: onboard | pay <acct_…> <amount> [pm_card_…] | payout <acct_…> | settle | outbox | reconcile | merchants | adjust <id> <debit account> <credit account> <amount> <reason>");
         return 2;
     }
 }

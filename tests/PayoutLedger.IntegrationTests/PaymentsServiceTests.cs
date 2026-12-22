@@ -110,6 +110,47 @@ public class PaymentsServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Ids_that_differ_only_in_case_are_different_payments()
+    {
+        await _ledger.Run(s => s.RecordCaptureAsync("pi_aB", M, 100m));
+        await _ledger.Run(s => s.RecordCaptureAsync("pi_Ab", M, 50m));
+
+        Assert.Equal(100m, (await _ledger.Run(s => s.GetPaymentAsync("pi_aB"))).Gross);
+        Assert.Equal(50m, (await _ledger.Run(s => s.GetPaymentAsync("pi_Ab"))).Gross);
+    }
+
+    [Fact]
+    public async Task Adjustment_posts_a_correction_once()
+    {
+        await Sale("p1", 100m);
+
+        await _ledger.Run(s => s.RecordAdjustmentAsync("adj_1", "platform:processor_fees", "platform:cash", 2m, "Stripe's monthly fee"));
+        await _ledger.Run(s => s.RecordAdjustmentAsync("adj_1", "platform:processor_fees", "platform:cash", 2m, "Stripe's monthly fee")); // entered twice
+        await _ledger.Run(s => s.RecordAdjustmentAsync("adj_2", $"{M}:available", "platform:cash", 10m, "Refund of p1")); // another one
+
+        Assert.Equal(2m, await LedgerBalance(Accounts.ProcessorFees));
+        Assert.Equal(88m, await LedgerBalance(Accounts.Cash));
+        Assert.Equal(86.80m, await Available());
+        var entries = (await _ledger.Run(s => s.GetJournalAsync())).Where(e => e.OperationType == OperationType.Adjustment).ToList();
+        Assert.Equal(["Adjustment adj_1: Stripe's monthly fee", "Adjustment adj_2: Refund of p1"], entries.Select(e => e.Description));
+        Assert.True(await _ledger.Run(s => s.IsLedgerInBalanceAsync()));
+        Assert.Empty(await _ledger.Run(s => s.FindBalanceMismatchesAsync()));
+    }
+
+    [Fact]
+    public async Task Adjustment_with_other_data_or_an_unknown_account_is_refused()
+    {
+        await _ledger.Run(s => s.RecordAdjustmentAsync("adj_1", "platform:bank", "platform:cash", 2m, "Withdrawn"));
+
+        Task Adjust(string id, string debit, decimal amount) =>
+            _ledger.Run(s => s.RecordAdjustmentAsync(id, debit, "platform:cash", amount, "Withdrawn"));
+        await Assert.ThrowsAsync<DomainException>(() => Adjust("adj_1", "platform:bank", 3m));
+        await Assert.ThrowsAsync<DomainException>(() => Adjust("adj_2", "platform:csah", 2m));
+        await Assert.ThrowsAsync<NotFoundException>(() => Adjust("adj_2", "acct_unknown:available", 2m));
+        Assert.Single(await _ledger.Run(s => s.GetJournalAsync()));
+    }
+
+    [Fact]
     public async Task Retried_capture_and_settle_post_once()
     {
         await Sale("p1", 100m);
@@ -335,7 +376,7 @@ public class PaymentsServiceTests : IAsyncLifetime
         await _ledger.Run(s => s.PayOutAllMerchantsAsync(today)); // run again the same day
 
         var payout = Assert.Single(payouts);
-        Assert.EndsWith("_20261217", payout.ExternalId.Value);
+        Assert.Equal($"po_{M}_20261217", payout.ExternalId.Value);
         Assert.Single(await Outbox());
         Assert.Equal(0m, await Available());
         Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync("restricted")));
@@ -399,13 +440,13 @@ public class PaymentsServiceTests : IAsyncLifetime
         var m2 = await _ledger.Run(s => s.RegisterMerchantAsync("m2", payoutsEnabled: true));
         await _ledger.Run(async s => { await s.RecordCaptureAsync("p1", "m2", 100m); await s.SettleAsync("p1"); });
         // m1's payout id for the day is taken by a payout to m2, so the run's payout to m1 is refused.
-        await _ledger.Run(s => s.CreatePayoutAsync($"po_{m1.Id}_{day:yyyyMMdd}", "m2"));
+        await _ledger.Run(s => s.CreatePayoutAsync(Payout.DailyId(m1, day).Value, "m2"));
         await _ledger.Run(async s => { await s.RecordCaptureAsync("p2", "m2", 50m); await s.SettleAsync("p2"); });
 
         var error = await Assert.ThrowsAsync<AggregateException>(() => _ledger.Run(s => s.PayOutAllMerchantsAsync(day)));
 
         Assert.Contains($"Payout to {M} failed", Assert.Single(error.InnerExceptions).Message);
-        Assert.Equal(48.25m, (await _ledger.Run(s => s.GetPayoutAsync($"po_{m2.Id}_{day:yyyyMMdd}"))).Amount);
+        Assert.Equal(48.25m, (await _ledger.Run(s => s.GetPayoutAsync(Payout.DailyId(m2, day).Value))).Amount);
     }
 
     private Task<List<OutboxInstruction>> Outbox() =>

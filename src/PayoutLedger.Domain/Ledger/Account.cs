@@ -23,6 +23,12 @@ public static class Accounts
     /// <summary>Fees the payment processor charges the platform: an expense, so normally positive.</summary>
     public static readonly Account ProcessorFees = new("platform:processor_fees");
 
+    /// <summary>What the platform has taken out of the processor to its own bank. Only adjustments post to it.</summary>
+    public static readonly Account Bank = new("platform:bank");
+
+    /// <summary>The platform's own accounts, one of each.</summary>
+    public static readonly IReadOnlyList<Account> Platform = [Cash, PayoutsInTransit, FeeRevenue, ProcessorFees, Bank];
+
     // A merchant's accounts are named by their Merchant.Id, the store's own id.
 
     /// <summary>Captured but not yet settled: owed to the merchant, not payable yet.</summary>

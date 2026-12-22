@@ -5,7 +5,7 @@ using PayoutLedger.Domain.Payments;
 namespace PayoutLedger.Application;
 
 /// <summary>
-/// Where payments, payouts, chargebacks and the ledger are kept. Implemented in Infrastructure;
+/// Where merchants, payments, payouts, chargebacks and the ledger are kept. Implemented in Infrastructure;
 /// the application only knows this interface.
 ///
 /// Concurrency, the two rules every implementation must keep:
@@ -34,6 +34,7 @@ public interface IPaymentsStore
     Task<Payment?> FindPaymentAsync(ExternalId externalId, CancellationToken cancellationToken);
     Task<Payout?> FindPayoutAsync(ExternalId externalId, CancellationToken cancellationToken);
     Task<Chargeback?> FindChargebackAsync(ExternalId externalId, CancellationToken cancellationToken);
+    Task<Adjustment?> FindAdjustmentAsync(ExternalId externalId, CancellationToken cancellationToken);
 
     // By the database's own id, as another row refers to it.
     Task<Merchant?> FindMerchantByIdAsync(long id, CancellationToken cancellationToken);
@@ -60,6 +61,7 @@ public interface IPaymentsStore
     void Add(Payment payment);
     void Add(Payout payout);
     void Add(Chargeback chargeback);
+    void Add(Adjustment adjustment);
     void Add(JournalEntry entry);
 
     Task<IReadOnlyList<Merchant>> ListMerchantsAsync(CancellationToken cancellationToken);

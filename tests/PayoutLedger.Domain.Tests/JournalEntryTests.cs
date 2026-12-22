@@ -30,6 +30,18 @@ public class JournalEntryTests
     }
 
     [Fact]
+    public void Adjustment_needs_two_accounts_a_positive_amount_and_a_reason()
+    {
+        static Adjustment Record(Account credit, decimal amount, string reason) =>
+            Adjustment.Record(new ExternalId("adj_1"), Accounts.ProcessorFees, credit, amount, reason, DateTimeOffset.UnixEpoch);
+
+        Assert.Equal(2m, Record(Accounts.Cash, 2m, "Monthly fee").Amount);
+        Assert.Throws<DomainException>(() => Record(Accounts.ProcessorFees, 2m, "Monthly fee"));
+        Assert.Throws<DomainException>(() => Record(Accounts.Cash, -2m, "Monthly fee"));
+        Assert.Throws<DomainException>(() => Record(Accounts.Cash, 2m, " "));
+    }
+
+    [Fact]
     public void Rejects_an_entry_that_does_not_balance()
     {
         var error = Assert.Throws<DomainException>(() =>

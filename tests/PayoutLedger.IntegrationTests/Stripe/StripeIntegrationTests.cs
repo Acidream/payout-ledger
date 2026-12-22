@@ -20,18 +20,18 @@ public class StripeIntegrationTests : IAsyncLifetime
     private readonly FakeStripe _stripe = new();
     private readonly ShiftedClock _clock = new();
     private readonly SqlServerLedger _ledger;
+    private readonly StripeOptions _options = new()
+    {
+        WebhookSecret = Secret, ConnectWebhookSecret = Secret, Currency = "eur", StuckPayoutAge = TimeSpan.Zero,
+    };
 
     public StripeIntegrationTests()
     {
-        var options = new StripeOptions
-        {
-            WebhookSecret = Secret, ConnectWebhookSecret = Secret, Currency = "eur", StuckPayoutAge = TimeSpan.Zero,
-        };
         _ledger = new SqlServerLedger(services =>
         {
             services.AddSingleton<TimeProvider>(_clock);
             services.AddSingleton<IStripeGateway>(_stripe);
-            services.AddPayoutLedgerStripe(options, runJobs: false);
+            services.AddPayoutLedgerStripe(_options, runJobs: false);
         });
     }
 
@@ -416,6 +416,66 @@ public class StripeIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Payout_and_reversal_refused_are_tried_again_until_the_payout_goes_through()
+    {
+        _options.StuckPayoutAge = TimeSpan.FromDays(3); // reported at once all the same
+        await RefusedPayoutLeftOnTheMerchantsAccount();
+
+        var report = await Reconcile(); // Stripe still refuses
+        await RunOutbox();
+        Assert.Contains(report.Differences, d => d.Contains("po1") && d.Contains("still in transit") && d.Contains("bank account is closed"));
+
+        _stripe.FailConnectedPayouts = _stripe.FailReversals = null; // the merchant has a new bank account
+        await Reconcile();
+        await RunOutbox();
+
+        Assert.Equal(["po1"], _stripe.PayoutsMade);
+        Assert.Equal(["po1"], _stripe.TransfersMade);
+        Assert.Equal(OutboxStatus.Done, Assert.Single(await Outbox()).Status);
+        Assert.True((report = await Reconcile()).IsClean, report.ToString());
+    }
+
+    [Theory]
+    [InlineData(0)] // reconciliation finds the stuck payout
+    [InlineData(3)] // too young for that: the runner finds the transfer reversed when it tries again
+    public async Task Refused_payout_whose_transfer_a_person_takes_back_returns_to_the_merchant(int stuckAfterDays)
+    {
+        _options.StuckPayoutAge = TimeSpan.FromDays(stuckAfterDays);
+        await RefusedPayoutLeftOnTheMerchantsAccount();
+        _stripe.FailConnectedPayouts = null; // Stripe would even make it now, out of money that is not there
+
+        _stripe.TakeBack("po1"); // in Stripe's dashboard
+        await Reconcile();
+        Assert.Equal(stuckAfterDays == 0 ? PayoutStatus.Failed : PayoutStatus.InTransit, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        await RunOutbox();
+
+        Assert.Empty(_stripe.PayoutsMade);
+        Assert.Equal(PayoutStatus.Failed, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M)));
+        var report = await Reconcile();
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Theory]
+    [InlineData("acct_other", 9680)]
+    [InlineData(M, 5000)]
+    public async Task Transfer_of_another_payout_under_the_same_id_is_neither_used_nor_taken_back(string destination, long amount)
+    {
+        // Left at Stripe by a ledger whose database was dropped.
+        _stripe.Transfers["po1"] = new TransferFacts("tr_old", destination, amount, 0);
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.FailConnectedPayouts = new StripeRefusedException("You have insufficient funds in your Stripe account.");
+
+        await RunOutbox();
+
+        Assert.Equal(0, _stripe.Transfers["po1"].AmountReversed);
+        Assert.Contains("tr_old", Assert.Single(await Outbox()).LastError);
+        Assert.Equal(PayoutStatus.Failed, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
+        Assert.Equal(96.80m, await _ledger.Run(s => s.GetAvailableBalanceAsync(M))); // for the next day's payout
+    }
+
+    [Fact]
     public async Task Transfer_made_before_Stripe_forgot_its_key_is_not_made_again()
     {
         await StripeSale("pi_1", 10000, fee: 175);
@@ -495,6 +555,32 @@ public class StripeIntegrationTests : IAsyncLifetime
 
         Assert.NotNull(Assert.Single(await Issues()).ResolvedAt);
         Assert.Equal(100m, (await _ledger.Run(s => s.GetChargebackAsync("dp_1"))).Amount);
+        Assert.True(report.IsClean, report.ToString());
+    }
+
+    [Fact]
+    public async Task Event_refused_for_another_reason_than_before_is_reported_with_the_new_one()
+    {
+        _stripe.Charges["pi_1"] = new ChargeFacts(10000, "eur", 175, "eur", DateTimeOffset.UtcNow);
+        await Deliver(StripeEvents.PaymentSucceeded("pi_1", "acct_late", 10000)); // refused: unknown merchant
+        await _ledger.Run(s => s.RegisterMerchantAsync("acct_late", payoutsEnabled: false));
+        _stripe.Charges["pi_1"] = _stripe.Charges["pi_1"] with { FeeCurrency = "usd" };
+
+        var report = await Reconcile();
+
+        Assert.Contains("is in usd", Assert.Single(report.Differences, d => d.Contains("still refused")));
+    }
+
+    [Fact]
+    public async Task Cash_difference_is_gone_once_a_person_posts_its_cause()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        _stripe.Balance = new BalanceFacts(9625, 0); // Stripe took its monthly fee
+        Assert.Contains("-2", Assert.Single((await Reconcile()).Differences));
+
+        await _ledger.Run(s => s.RecordAdjustmentAsync("adj_1", "platform:processor_fees", "platform:cash", 2m, "Stripe's monthly fee"));
+
+        var report = await Reconcile();
         Assert.True(report.IsClean, report.ToString());
     }
 
@@ -622,6 +708,17 @@ public class StripeIntegrationTests : IAsyncLifetime
     {
         public TimeSpan Offset { get; set; }
         public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Offset;
+    }
+
+    /// <summary>A payout, po1, that Stripe refused after its transfer, and whose transfer it refused to take back.</summary>
+    private async Task RefusedPayoutLeftOnTheMerchantsAccount()
+    {
+        await StripeSale("pi_1", 10000, fee: 175);
+        await _ledger.Run(s => s.CreatePayoutAsync("po1", M));
+        _stripe.FailConnectedPayouts = new StripeRefusedException("The bank account is closed.");
+        _stripe.FailReversals = new StripeRefusedException("The account's balance is too low.");
+        await RunOutbox();
+        Assert.Equal(PayoutStatus.InTransit, (await _ledger.Run(s => s.GetPayoutAsync("po1"))).Status);
     }
 
     /// <summary>A Stripe payment delivered by webhook and settled; Stripe's balance holds what the platform kept.</summary>

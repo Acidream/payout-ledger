@@ -30,8 +30,11 @@ internal sealed class FakeStripe : IStripeGateway
     public List<string> TransfersMade { get; } = [];
     public List<string> PayoutsMade { get; } = [];
 
-    /// <summary>Idempotency keys Stripe still remembers: a request with one of them gets what the first one did.</summary>
-    private readonly HashSet<string> _idempotencyKeys = [];
+    /// <summary>
+    /// Idempotency keys Stripe still remembers, with the refusal it answered, if it did: a request
+    /// with one of them gets that same answer, even once the refusal's cause is gone.
+    /// </summary>
+    private readonly Dictionary<string, StripeRefusedException?> _idempotencyKeys = [];
 
     /// <summary>Set to make the next calls of that kind fail.</summary>
     public Exception? FailTransfers { get; set; }
@@ -47,6 +50,25 @@ internal sealed class FakeStripe : IStripeGateway
 
     /// <summary>A day passes: Stripe removes idempotency keys after 24 hours and takes a request that reuses one as new.</summary>
     public void ForgetIdempotencyKeys() => _idempotencyKeys.Clear();
+
+    /// <summary>Stripe's answer to a request that moves money: the stored one, or what <paramref name="make"/> does unless <paramref name="failure"/> is set.</summary>
+    private void Answer(string idempotencyKey, Exception? failure, Action make)
+    {
+        if (_idempotencyKeys.TryGetValue(idempotencyKey, out var stored))
+        {
+            if (stored is not null)
+                throw stored;
+            return;
+        }
+        if (failure is not null)
+        {
+            if (failure is StripeRefusedException refusal) // other errors never reached Stripe
+                _idempotencyKeys[idempotencyKey] = refusal;
+            throw failure;
+        }
+        make();
+        _idempotencyKeys[idempotencyKey] = null;
+    }
 
     public Task<ChargeFacts> GetPaymentChargeAsync(string paymentIntentId, CancellationToken cancellationToken) =>
         Charges.TryGetValue(paymentIntentId, out var charge)
@@ -78,43 +100,42 @@ internal sealed class FakeStripe : IStripeGateway
     public Task SendTransferAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken)
     {
         TransferCalls++;
-        if (FailTransfers is { } error)
-            throw error;
-        if (_idempotencyKeys.Add($"{payoutId}:transfer"))
+        Answer($"{payoutId}:transfer", FailTransfers, () =>
         {
             TransfersMade.Add(payoutId);
-            Transfers.TryAdd(payoutId, new TransferFacts($"tr_{payoutId}", amount, 0));
+            Transfers.TryAdd(payoutId, new TransferFacts($"tr_{payoutId}", account, amount, 0));
             Balance = Balance with { Available = Balance.Available - amount };
-        }
+        });
         if (LoseTransferResponses is { } lost)
             throw lost;
         return Task.CompletedTask;
     }
 
-    public Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken)
+    public Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, string requestKey, CancellationToken cancellationToken)
     {
-        if (FailConnectedPayouts is { } error)
-            throw error;
-        if (_idempotencyKeys.Add($"{payoutId}:payout"))
+        Answer($"{requestKey}:payout", FailConnectedPayouts, () =>
         {
             PayoutsMade.Add(payoutId);
             ConnectedPayouts.TryAdd(payoutId, (account, new ConnectedPayoutFacts($"po_stripe_{payoutId}", "pending")));
-        }
+        });
         if (LoseConnectedPayoutResponses is { } lost)
             throw lost;
         return Task.CompletedTask;
     }
 
-    public Task ReverseTransferAsync(string payoutId, CancellationToken cancellationToken)
+    public Task ReverseTransferAsync(string payoutId, string requestKey, CancellationToken cancellationToken)
     {
-        if (FailReversals is { } error)
-            throw error;
-        if (Transfers.TryGetValue(payoutId, out var transfer) && transfer.AmountReversed < transfer.Amount)
-        {
-            Transfers[payoutId] = transfer with { AmountReversed = transfer.Amount };
-            Balance = Balance with { Available = Balance.Available + transfer.Amount - transfer.AmountReversed };
-        }
+        if (Transfers.TryGetValue(payoutId, out var transfer) && !transfer.IsReversed)
+            Answer($"{requestKey}:reversal", FailReversals, () => TakeBack(payoutId));
         return Task.CompletedTask;
+    }
+
+    /// <summary>Reverses what is left of a transfer, as a person can in Stripe's dashboard.</summary>
+    public void TakeBack(string payoutId)
+    {
+        var transfer = Transfers[payoutId];
+        Transfers[payoutId] = transfer with { AmountReversed = transfer.Amount };
+        Balance = Balance with { Available = Balance.Available + transfer.Amount - transfer.AmountReversed };
     }
 
     public Task<string> CreateTestMerchantAsync(string country, string currency, CancellationToken cancellationToken)

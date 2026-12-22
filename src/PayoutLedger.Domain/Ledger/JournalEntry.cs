@@ -1,8 +1,8 @@
 namespace PayoutLedger.Domain.Ledger;
 
 /// <summary>
-/// One balanced, immutable ledger entry. It names the operation it records and the payment, payout
-/// or chargeback it was for (see <see cref="EntrySource"/>); the store allows one entry per
+/// One balanced, immutable ledger entry. It names the operation it records and the payment, payout,
+/// chargeback or adjustment it was for (see <see cref="EntrySource"/>); the store allows one entry per
 /// operation and row, so a retried webhook or job cannot post twice.
 /// </summary>
 public sealed class JournalEntry
@@ -12,8 +12,8 @@ public sealed class JournalEntry
     private JournalEntry() => Description = null!; // for loading from the store
 
     private JournalEntry(EntrySource source, string description, DateTimeOffset postedAt) =>
-        (OperationType, PaymentId, PayoutId, ChargebackId, Description, PostedAt) =
-            (source.OperationType, source.PaymentId, source.PayoutId, source.ChargebackId,
+        (OperationType, PaymentId, PayoutId, ChargebackId, AdjustmentId, Description, PostedAt) =
+            (source.OperationType, source.PaymentId, source.PayoutId, source.ChargebackId, source.AdjustmentId,
                 description, postedAt);
 
     /// <summary>Assigned by the store, in posting order.</summary>
@@ -29,6 +29,9 @@ public sealed class JournalEntry
 
     /// <summary>Set on chargeback entries.</summary>
     public long? ChargebackId { get; private set; }
+
+    /// <summary>Set on adjustment entries.</summary>
+    public long? AdjustmentId { get; private set; }
 
     public string Description { get; private set; }
     public DateTimeOffset PostedAt { get; private set; }

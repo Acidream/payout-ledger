@@ -11,6 +11,7 @@ public enum OperationType
     ChargebackOpened = 6,
     ChargebackWon = 7,
     PayoutReturned = 8,
+    Adjustment = 9,
 }
 
 /// <summary>The rows an entry can name.</summary>
@@ -20,24 +21,27 @@ public enum SourceRows
     Payment = 1,
     Payout = 2,
     Chargeback = 4,
+    Adjustment = 8,
 }
 
 /// <summary>
-/// The operation an entry records and the payment, payout or chargeback it was for. Each operation
+/// The operation an entry records and the payment, payout, chargeback or adjustment it was for. Each operation
 /// is posted once per row: the store refuses a second entry with the same source, so a retried
 /// webhook or job cannot post twice. A chargeback names its payment too, so every entry that moved
 /// a payment's money can be found by its id.
 /// </summary>
 public sealed record EntrySource
 {
-    private EntrySource(OperationType operationType, long? paymentId = null, long? payoutId = null, long? chargebackId = null)
+    private EntrySource(
+        OperationType operationType, long? paymentId = null, long? payoutId = null, long? chargebackId = null, long? adjustmentId = null)
     {
         var named = (paymentId is null ? 0 : SourceRows.Payment)
             | (payoutId is null ? 0 : SourceRows.Payout)
-            | (chargebackId is null ? 0 : SourceRows.Chargeback);
+            | (chargebackId is null ? 0 : SourceRows.Chargeback)
+            | (adjustmentId is null ? 0 : SourceRows.Adjustment);
         if (named != RowsNamedBy(operationType))
             throw new DomainException($"A {operationType} entry names {RowsNamedBy(operationType)}, not {named}.");
-        (OperationType, PaymentId, PayoutId, ChargebackId) = (operationType, paymentId, payoutId, chargebackId);
+        (OperationType, PaymentId, PayoutId, ChargebackId, AdjustmentId) = (operationType, paymentId, payoutId, chargebackId, adjustmentId);
     }
 
     /// <summary>The one place that says which rows each operation names; the others stay null.</summary>
@@ -46,6 +50,7 @@ public sealed record EntrySource
         OperationType.Capture or OperationType.Settle => SourceRows.Payment,
         OperationType.Payout or OperationType.PayoutPaid or OperationType.PayoutFailed or OperationType.PayoutReturned => SourceRows.Payout,
         OperationType.ChargebackOpened or OperationType.ChargebackWon => SourceRows.Payment | SourceRows.Chargeback,
+        OperationType.Adjustment => SourceRows.Adjustment,
         _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
     };
 
@@ -53,9 +58,11 @@ public sealed record EntrySource
     public long? PaymentId { get; }
     public long? PayoutId { get; }
     public long? ChargebackId { get; }
+    public long? AdjustmentId { get; }
 
     /// <summary>False while a row it names has not been added to the store (its id is still 0).</summary>
-    public bool NamesStoredRows => PaymentId is not <= 0 && PayoutId is not <= 0 && ChargebackId is not <= 0;
+    public bool NamesStoredRows =>
+        PaymentId is not <= 0 && PayoutId is not <= 0 && ChargebackId is not <= 0 && AdjustmentId is not <= 0;
 
     public static EntrySource Capture(long paymentId) => new(OperationType.Capture, paymentId: paymentId);
     public static EntrySource Settle(long paymentId) => new(OperationType.Settle, paymentId: paymentId);
@@ -70,8 +77,15 @@ public sealed record EntrySource
     public static EntrySource ChargebackWon(long chargebackId, long paymentId) =>
         new(OperationType.ChargebackWon, paymentId: paymentId, chargebackId: chargebackId);
 
-    public override string ToString() =>
-        $"{OperationType} of " + (ChargebackId is { } c ? $"chargeback #{c}" : PayoutId is { } p ? $"payout #{p}" : $"payment #{PaymentId}");
+    public static EntrySource Adjustment(long adjustmentId) => new(OperationType.Adjustment, adjustmentId: adjustmentId);
+
+    public override string ToString() => $"{OperationType} of " + this switch
+    {
+        { AdjustmentId: { } a } => $"adjustment #{a}",
+        { ChargebackId: { } c } => $"chargeback #{c}",
+        { PayoutId: { } p } => $"payout #{p}",
+        _ => $"payment #{PaymentId}",
+    };
 }
 
 /// <summary>An entry the domain wants posted: what it is for, a description, and its postings.</summary>

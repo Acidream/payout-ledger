@@ -62,7 +62,7 @@ ol.steps{list-style:none;margin:0;padding:0}
 <li><svg viewBox="0 0 44 18"><line x1="2" x2="32" y1="9" y2="9" stroke="var(--car)" stroke-width="1.6"/><path d="M42 9l-12 -6v12z" fill="var(--car)"/></svg>Left to a person</li>
 </ul>
 <figure>
-<div class="scroll"><svg id="seq" role="img" aria-label="One reconciliation run. Start: the hourly job or a person runs it. Replay missed events: for the platform and then each merchant's account, the reconciler reads its cursor, lists Stripe's events since then, runs them through the webhook handlers and saves the cursor. Restart the outbox: instructions that gave up are set to pending again. Finish stuck payouts: for payouts in transit over 3 days it looks up their transfer and payout at Stripe and confirms, returns or fails them. Retry refused events: refused events go through the handlers again. Compare cash: it reads the ledger's cash and Stripe's balance and compares. Report: differences go back to the caller and the log."></svg></div>
+<div class="scroll"><svg id="seq" role="img" aria-label="One reconciliation run. Start: the hourly job or a person runs it. Replay missed events: for the platform and then each merchant's account, the reconciler reads its cursor, lists Stripe's events since then, runs them through the webhook handlers and saves the cursor. Restart the outbox: instructions that gave up, or were refused and left money in between, are set to pending again. Finish stuck payouts: for payouts in transit over 3 days it looks up their transfer and payout at Stripe and confirms, returns or fails them. Retry refused events: refused events go through the handlers again. Compare cash: it reads the ledger's cash and Stripe's balance and compares. Report: differences go back to the caller and the log."></svg></div>
 <figcaption>Time runs down; a step’s number links to how it is done. The two columns on the right say what each part can repair by itself, and what it leaves to a person: those go in the run’s report and the error log, every run, until someone fixes the cause. Every call to Stripe is a read; what reconciliation restarts is sent later by the outbox runner.</figcaption>
 </figure>
 </div></header>
@@ -84,16 +84,16 @@ ol.steps{list-style:none;margin:0;padding:0}
 <li id="s6"><div class="n">6</div><div><h4>The same for each merchant’s account <span>· ledger app → merchant’s account</span></h4><p>Steps 2 to 5 again for each merchant, with the header <code>Stripe-Account: acct_…</code>. These are the connected account’s own events, such as <code>payout.paid</code>, <code>payout.failed</code> and <code>account.updated</code>, which otherwise reach the ledger by the Connect webhook.</p><p class="c"><code>StripeGateway.ListEventsAsync</code></p></div></li>
 </ol></div>
 
-<div class="phase"><div class="ph"><h3>Restart the outbox</h3><p>Instructions to Stripe that gave up after 8 temporary errors in a row get another chance.</p></div>
+<div class="phase"><div class="ph"><h3>Restart the outbox</h3><p>Instructions to Stripe that gave up after 8 temporary errors in a row get another chance, and so do refused ones that left money in between.</p></div>
 <ol class="steps">
-<li id="s7"><div class="n">7</div><div><h4>Requeue what gave up <span>· ledger app → database</span></h4><p>An <code>Outbox</code> row with status GaveUp is set back to Pending, with its attempts at zero and due now; the outbox runner picks it up within seconds, outside this run. A Return that Stripe refused is requeued too, and reported as a difference, as its money is still on the merchant’s Stripe balance. Nothing is made twice, even if the first attempt was a day ago: the payout’s idempotency keys cover a retry for 24 hours, and “if you reuse a key after Stripe removes it, Stripe treats the request as new,” so the runner first looks for a Transfer and a Payout already made for the payout, with the lookups of steps 9 and 10.</p><p class="c"><code>StripeReconciler.RequeueGivenUpInstructionsAsync → OutboxInstruction.Requeue</code></p></div></li>
+<li id="s7"><div class="n">7</div><div><h4>Requeue what is unfinished <span>· ledger app → database</span></h4><p>An <code>Outbox</code> row with status GaveUp is set back to Pending, with its attempts at zero and due now; the outbox runner picks it up within seconds, outside this run. A Return that Stripe refused, and a refused Send whose payout is still in transit, are requeued too and reported as differences, as their money is still on the merchant’s Stripe balance or held up in transit. After a refusal the requests get new idempotency keys, since Stripe repeats a stored refusal for 24 hours. Nothing is made twice, even if the first attempt was a day ago: otherwise the idempotency keys stay the same and cover a retry for 24 hours, and “if you reuse a key after Stripe removes it, Stripe treats the request as new,” so the runner first looks for a Transfer and a Payout already made for the payout, with the lookups of steps 9 and 10.</p><p class="c"><code>StripeReconciler.RequeueInstructionsAsync → OutboxInstruction.Requeue</code></p></div></li>
 </ol></div>
 
 <div class="phase"><div class="ph"><h3>Finish stuck payouts</h3><p>A payout the ledger still has in transit after 3 days is settled by what Stripe did with its transfer and payout.</p></div>
 <ol class="steps">
 <li id="s8"><div class="n">8</div><div><h4>Find payouts stuck in transit <span>· ledger app → database</span></h4><p>Payouts with status InTransit created more than 3 days ago (<code>StuckPayoutAge</code>), with their Send row in the outbox.</p><p class="c"><code>StripeReconciler.ResolveStuckPayoutsAsync → PaymentsService.GetPayoutsInTransitAsync</code></p></div></li>
-<li id="s9"><div class="n">9</div><div><h4>Look for its Transfer <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/transfers</code> with <code>transfer_group</code> = the payout’s id. No transfer and a Send row that failed: Stripe refused it, so the payout is failed and the money returns to the merchant’s available balance. No transfer otherwise: reported, as the ledger cannot tell what happened.</p><p class="c"><code>StripeGateway.FindTransferAsync</code></p></div></li>
-<li id="s10"><div class="n">10</div><div><h4>Look for its Payout <span>· ledger app → merchant’s account</span></h4><p><code>GET /v1/payouts</code> on the merchant’s account, for payouts made since the ledger’s payout, until one’s <code>metadata[ledger_payout]</code> is the payout’s id; Stripe cannot filter payouts by metadata. Transferred but no payout found: reported.</p><p class="c"><code>StripeGateway.FindConnectedPayoutAsync</code></p></div></li>
+<li id="s9"><div class="n">9</div><div><h4>Look for its Transfer <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/transfers</code> with <code>transfer_group</code> = the payout’s id. No transfer: reported; the outbox runner still has its Send row to carry out.</p><p class="c"><code>StripeGateway.FindTransferAsync</code></p></div></li>
+<li id="s10"><div class="n">10</div><div><h4>Look for its Payout <span>· ledger app → merchant’s account</span></h4><p><code>GET /v1/payouts</code> on the merchant’s account, for payouts made since the ledger’s payout, until one’s <code>metadata[ledger_payout]</code> is the payout’s id; Stripe cannot filter payouts by metadata. No payout found, and the transfer was taken back: the payout is failed and the money returns to the merchant’s available balance. No payout found otherwise: reported.</p><p class="c"><code>StripeGateway.FindConnectedPayoutAsync</code></p></div></li>
 <li id="s11"><div class="n">11</div><div><h4>Settle it by Stripe’s answer <span>· ledger app</span></h4><p><code>paid</code>: the payout is confirmed, as <code>payout.paid</code> would have. <code>failed</code> or <code>canceled</code>: a Return goes in the outbox, as <code>payout.failed</code> would have; the runner reverses the transfer, then fails the payout. Still <code>pending</code> or <code>in_transit</code>: noted, and looked at again next run.</p><p class="c"><code>PaymentsService.ConfirmPayoutAsync / ReportPayoutFailedAsync / FailPayoutAsync</code></p></div></li>
 </ol></div>
 
@@ -107,7 +107,7 @@ ol.steps{list-style:none;margin:0;padding:0}
 <ol class="steps">
 <li id="s14"><div class="n">14</div><div><h4>Read what the ledger expects <span>· ledger app → database</span></h4><p>First every stored balance is checked against the sum of its postings, and one that differs is reported. Then: The balance of <code>platform:cash</code>, and for each payout still in transit what Stripe shows as transferred and not reversed (<code>GET /v1/transfers</code> by its <code>transfer_group</code>). That money has left Stripe’s platform balance already, but leaves the ledger’s cash only when the payout is confirmed.</p><p class="c"><code>StripeReconciler.CompareAsync</code></p></div></li>
 <li id="s15"><div class="n">15</div><div><h4>Read Stripe’s balance <span>· ledger app → platform’s account</span></h4><p><code>GET /v1/balance</code>: available plus pending, in the configured currency.</p><p class="c"><code>StripeGateway.GetPlatformBalanceAsync</code></p></div></li>
-<li id="s16"><div class="n">16</div><div><h4>Compare <span>· ledger app</span></h4><p>Stripe’s balance should equal the ledger’s cash less what was transferred for payouts in transit. Any other amount is reported with its sign, never booked: a person finds the cause and corrects it. A payout whose Transfer is made but whose Payout is still being retried is counted by its transfer, so it shows no difference.</p><p class="c"><code>StripeReconciler.CompareAsync</code></p></div></li>
+<li id="s16"><div class="n">16</div><div><h4>Compare <span>· ledger app</span></h4><p>Stripe’s balance should equal the ledger’s cash less what was transferred for payouts in transit. Any other amount is reported with its sign, never booked: a person finds the cause and posts it with the <code>adjust</code> command. A payout whose Transfer is made but whose Payout is still being retried is counted by its transfer, so it shows no difference.</p><p class="c"><code>StripeReconciler.CompareAsync</code></p></div></li>
 </ol></div>
 
 <div class="phase"><div class="ph"><h3>Report</h3><p>What was repaired, and every difference left.</p></div>
@@ -125,11 +125,12 @@ ol.steps{list-style:none;margin:0;padding:0}
 <tr><td>An event came before what it refers to: a dispute before its payment</td><td>4</td><td>Booked once its payment is known; the replay waits for it</td><td class="left">Reported while it waits</td></tr>
 <tr><td>The outbox gave up after 8 temporary errors</td><td>7</td><td>Tried again; what Stripe made on an earlier attempt is found, not made again</td><td class="left"></td></tr>
 <tr><td><code>payout.paid</code> or <code>payout.failed</code> was missed and not replayed</td><td>10, 11</td><td>Confirmed, or returned, after 3 days</td><td class="left"></td></tr>
-<tr><td>Stripe refused a transfer, but the payout stayed in transit</td><td>9</td><td>Failed; the money returns to the merchant’s available balance</td><td class="left"></td></tr>
-<tr><td>A payout has no transfer and no failed Send row, or a transfer but no payout</td><td>9, 10</td><td></td><td class="left">Reported every run</td></tr>
+<tr><td>Stripe refused a payout, and refused to take its transfer back</td><td>7</td><td>Tried again every run, with new idempotency keys</td><td class="left">Reported until it works</td></tr>
+<tr><td>A person took a refused payout’s transfer back in Stripe’s dashboard</td><td>7, 10</td><td>Failed; the money returns to the merchant’s available balance</td><td class="left"></td></tr>
+<tr><td>A payout has no transfer after 3 days, or a transfer but no payout</td><td>9, 10</td><td></td><td class="left">Reported every run</td></tr>
 <tr><td>A payment came in before its merchant was registered</td><td>13</td><td>Booked once the merchant is registered</td><td class="left"></td></tr>
 <tr><td>A refund: not in this sample</td><td>13, 16</td><td></td><td class="left">Reported as refused and as a cash difference</td></tr>
-<tr><td>Stripe charged or moved money the ledger does not know about: a fee not tied to a charge or dispute, a change in Stripe’s dashboard</td><td>16</td><td></td><td class="left">Reported as a cash difference</td></tr>
+<tr><td>Stripe charged or moved money the ledger does not know about: a fee not tied to a charge or dispute, a change in Stripe’s dashboard</td><td>16</td><td></td><td class="left">Reported as a cash difference, until its cause is posted with <code>adjust</code></td></tr>
 </tbody>
 </table></div>
 </div></section>
@@ -139,7 +140,7 @@ ol.steps{list-style:none;margin:0;padding:0}
 <div class="cols">
 <div><h3>It only reads Stripe</h3><p>Every call it makes is a GET. What it restarts, the outbox runner sends later, after looking for what Stripe made on an earlier attempt.</p></div>
 <div><h3>It repairs through the usual use cases</h3><p>Replayed and retried events go through the webhook handlers, and stuck payouts through the payout use cases, so every rule applies and nothing is booked twice.</p></div>
-<div><h3>It never books a guess</h3><p>Where Stripe’s records do not explain a difference, it reports it and changes nothing. A person finds the cause and corrects it.</p></div>
+<div><h3>It never books a guess</h3><p>Where Stripe’s records do not explain a difference, it reports it and changes nothing. A person finds the cause and posts it with <code>adjust</code>.</p></div>
 <div><h3>It runs on one instance</h3><p>Runs can repeat safely, but two at once on different machines were not planned for: their cursors and requeues could cross.</p></div>
 </div>
 </div></section>
@@ -157,7 +158,7 @@ const S=[
  ['j',2,2,'Webhook handlers','booked already: no change'],
  ['d',2,1,'save cursor','ReadUpTo = last event run'],
  ['c',2,4,'GET /v1/events','Stripe-Account: acct_…, then 2–5'],
- ['d',2,1,'Outbox: GaveUp → Pending','attempts start over'],
+ ['d',2,1,'Outbox: back to Pending','attempts start over'],
  ['d',2,1,'read Payouts','in transit for over 3 days'],
  ['c',2,3,'GET /v1/transfers','transfer_group = po_…'],
  ['c',2,4,'GET /v1/payouts','Stripe-Account: acct_…, find po_…'],
@@ -170,10 +171,10 @@ const S=[
  ['r',2,0,'report','differences logged as errors'],
 ];
 // Phases: name, what it covers, first and last step.
-const PH=[['Start','hourly, or by hand',0,0],['Replay missed events','for the platform, then each merchant',1,5],['Restart the outbox','instructions that gave up',6,6],['Finish stuck payouts','in transit for over 3 days',7,10],['Retry refused events','in StripeEventIssues',11,12],['Compare cash','after the repairs',13,15],['Report','to the caller and the log',16,16]];
+const PH=[['Start','hourly, or by hand',0,0],['Replay missed events','for the platform, then each merchant',1,5],['Restart the outbox','instructions left unfinished',6,6],['Finish stuck payouts','in transit for over 3 days',7,10],['Retry refused events','in StripeEventIssues',11,12],['Compare cash','after the repairs',13,15],['Report','to the caller and the log',16,16]];
 // What each part repairs, and what it leaves to a person.
-const FIX=[[1,5,'missed events','booked once each'],[6,6,'given-up rows','run again'],[7,10,'stuck payouts','paid, returned or failed'],[11,12,'refused events','booked if now allowed'],[13,15,'nothing','only compares']];
-const LEFT=[[1,5,'replay stopped','event not known yet, or a failed call'],[6,6,'nothing',''],[7,10,'payout unexplained','no transfer, or no payout'],[11,12,'still refused','a refund, say'],[13,15,'cash difference','Stripe ≠ expected'],[16,16,'all of these','logged as errors']];
+const FIX=[[1,5,'missed events','booked once each'],[6,6,'unfinished rows','run again'],[7,10,'stuck payouts','paid, returned or failed'],[11,12,'refused events','booked if now allowed'],[13,15,'nothing','only compares']];
+const LEFT=[[1,5,'replay stopped','event not known yet, or a failed call'],[6,6,'still refused','tried again every run'],[7,10,'payout unexplained','no transfer, or no payout'],[11,12,'still refused','a refund, say'],[13,15,'cash difference','Stripe ≠ expected'],[16,16,'all of these','logged as errors']];
 const C1=[1040,160],C2=[1205,160],W=1375,G=58,PH_H=34,MONO='font-family="ui-monospace,Consolas,monospace"';
 
 let y=66;const R=[],B=[];

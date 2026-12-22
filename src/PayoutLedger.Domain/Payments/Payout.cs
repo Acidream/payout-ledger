@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using PayoutLedger.Domain.Ledger;
 
 namespace PayoutLedger.Domain.Payments;
@@ -34,6 +37,22 @@ public sealed class Payout : ExternallyIdentified
             return null;
         var owed = Accounts.OwedToMerchant(available.Balance);
         return owed < fees.MinimumPayout ? null : new Payout(externalId, merchant.Id, owed, now);
+    }
+
+    /// <summary>
+    /// The id of a merchant's payout of the daily run: who they are outside, and the day. Never their
+    /// <see cref="ExternallyIdentified.Id"/>: a new database counts those from 1 again, while the
+    /// processor still knows the payouts of the old one by their ids. An outside id too long to fit
+    /// goes in as a hash.
+    /// </summary>
+    public static ExternalId DailyId(Merchant merchant, DateOnly day)
+    {
+        string For(string who) => string.Create(CultureInfo.InvariantCulture, $"po_{who}_{day:yyyyMMdd}");
+
+        var who = merchant.ExternalId.Value;
+        return new ExternalId(For(who).Length <= ExternalId.MaxLength
+            ? For(who)
+            : For(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(who)))[..32]));
     }
 
     public bool IsFor(Merchant merchant) => MerchantId == merchant.Id;

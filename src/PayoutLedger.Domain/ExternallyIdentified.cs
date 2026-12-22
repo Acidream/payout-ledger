@@ -1,6 +1,6 @@
 namespace PayoutLedger.Domain;
 
-/// <summary>A payment, payout or chargeback: known outside by its <see cref="ExternalId"/>, inside by its <see cref="Id"/>.</summary>
+/// <summary>A merchant, payment, payout, chargeback or adjustment: known outside by its <see cref="ExternalId"/>, inside by its <see cref="Id"/>.</summary>
 public abstract class ExternallyIdentified
 {
     protected ExternallyIdentified() { } // for loading from the store

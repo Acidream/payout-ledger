@@ -2,7 +2,10 @@ using Stripe;
 
 namespace PayoutLedger.Stripe;
 
-/// <summary>Stripe refused a request for good (a 4xx other than a conflict or rate limit): trying again will not help.</summary>
+/// <summary>
+/// Stripe refused a request for good: the same request again gets the same answer. Not a conflict, a
+/// rate limit, or an API key that is wrong, expired or lacks a permission: those pass, or are put right.
+/// </summary>
 public sealed class StripeRefusedException(string message, Exception? inner = null) : Exception(message, inner);
 
 /// <param name="Amount">What was captured, in the smallest currency unit.</param>
@@ -12,7 +15,12 @@ public sealed record ChargeFacts(long Amount, string Currency, long ProcessorFee
 
 public sealed record AccountFacts(string Id, bool PayoutsEnabled);
 
-public sealed record TransferFacts(string Id, long Amount, long AmountReversed);
+/// <param name="Destination">The connected account it went to.</param>
+public sealed record TransferFacts(string Id, string Destination, long Amount, long AmountReversed)
+{
+    /// <summary>All of it is back on the platform's balance.</summary>
+    public bool IsReversed => AmountReversed >= Amount;
+}
 
 /// <param name="Status">Stripe's payout status: pending, in_transit, paid, failed or canceled.</param>
 public sealed record ConnectedPayoutFacts(string Id, string Status);
@@ -21,10 +29,11 @@ public sealed record BalanceFacts(long Available, long Pending);
 
 /// <summary>
 /// Every call the integration makes to Stripe. Implemented with Stripe.net by <see cref="StripeGateway"/>,
-/// and by a fake in the tests. Calls that move money take the ledger payout's id, which makes
-/// their idempotency keys: called again within 24 hours, Stripe returns what it did the first time.
-/// Stripe removes a key after that and takes a later call as new, so a caller that may retry later
-/// looks for what an earlier call made (<see cref="FindTransferAsync"/>, <see cref="FindConnectedPayoutAsync"/>) first.
+/// and by a fake in the tests. Calls that move money have an idempotency key, made from the ledger
+/// payout's id: called again within 24 hours, Stripe returns what it answered the first time, an error
+/// too. So a call that is to be decided anew after a refusal takes a <c>requestKey</c> that changes with
+/// each one. Stripe removes a key after 24 hours and takes a later call as new, so a caller that may retry
+/// later looks for what an earlier call made (<see cref="FindTransferAsync"/>, <see cref="FindConnectedPayoutAsync"/>) first.
 /// Errors: <see cref="StripeRefusedException"/> is final; anything else may succeed on a retry.
 /// </summary>
 public interface IStripeGateway
@@ -47,14 +56,14 @@ public interface IStripeGateway
     /// <param name="createdAfter">When the ledger made its payout: Stripe's cannot be older, so older ones are not looked at.</param>
     Task<ConnectedPayoutFacts?> FindConnectedPayoutAsync(string account, string payoutId, DateTimeOffset createdAfter, CancellationToken cancellationToken);
 
-    /// <summary>Moves the payout's amount from the platform to the merchant's account.</summary>
+    /// <summary>Moves the payout's amount from the platform to the merchant's account. Refused, it is never asked again: the payout has failed.</summary>
     Task SendTransferAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken);
 
     /// <summary>Pays the amount out from the merchant's account to their bank.</summary>
-    Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken);
+    Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, string requestKey, CancellationToken cancellationToken);
 
     /// <summary>Takes back what is left of the payout's transfer. Does nothing if there is no transfer or it is reversed already.</summary>
-    Task ReverseTransferAsync(string payoutId, CancellationToken cancellationToken);
+    Task ReverseTransferAsync(string payoutId, string requestKey, CancellationToken cancellationToken);
 
     /// <summary>Creates a Custom connected account filled with Stripe's test-mode data. Returns its id.</summary>
     Task<string> CreateTestMerchantAsync(string country, string currency, CancellationToken cancellationToken);

@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using PayoutLedger.Application;
 using PayoutLedger.Domain;
 using PayoutLedger.Domain.Ledger;
@@ -107,6 +108,44 @@ public class ConcurrencyTests : IAsyncLifetime
             Task.Run(() => Unit(1, Accounts.FeeRevenue, Accounts.Cash)));
 
         Assert.Equal(3, attempts); // both finished, one of them on its second run
+    }
+
+    [Fact]
+    public async Task Unit_chosen_as_deadlock_victim_while_it_saves_is_run_again()
+    {
+        // The same, but the victim is hit in SaveChanges, whose errors EF Core wraps once more. The
+        // unit holds the cash balance and saves the merchant; the other holds the merchant, wants the
+        // cash balance, and has the higher priority, so it is always the unit that is rolled back.
+        await Sale("p1", 100m);
+        var attempts = 0;
+        var unitHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var unit = Task.Run(() => _ledger.RunStore(store => store.InTransactionAsync(async ct =>
+        {
+            attempts++;
+            await store.LockBalanceAsync(Accounts.Cash, ct);
+            var merchant = (await store.FindMerchantAsync(new ExternalId(M), ct))!; // before the other locks it
+            merchant.SetPayoutsEnabled(false);
+            unitHolds.TrySetResult();
+            await otherHolds.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return 0;
+        }, CancellationToken.None)));
+
+        await unitHolds.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await _ledger.RunDb(async db =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await db.Database.ExecuteSqlRawAsync("SET DEADLOCK_PRIORITY HIGH; UPDATE Merchants SET PayoutsEnabled = PayoutsEnabled");
+            otherHolds.SetResult();
+            await db.Database.ExecuteSqlRawAsync("UPDATE AccountBalances SET Balance = Balance WHERE Account = 'platform:cash'; SET DEADLOCK_PRIORITY NORMAL");
+            await transaction.CommitAsync();
+            return 0;
+        });
+        await unit;
+
+        Assert.Equal(2, attempts);
+        Assert.False((await _ledger.Run(s => s.GetMerchantAsync(M))).PayoutsEnabled);
     }
 
     [Fact]

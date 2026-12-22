@@ -33,7 +33,7 @@ public sealed class ReconciliationReport
 /// reports what is still different:
 /// <list type="number">
 /// <item>Replays events the webhooks missed, from a cursor per account, through the same handlers.</item>
-/// <item>Settles stuck payouts by what Stripe did with their transfer and payout, and requeues outbox instructions that gave up or whose Return was refused.</item>
+/// <item>Requeues outbox instructions that gave up, or were refused and left money in between, and settles stuck payouts by what Stripe did with their transfer and payout.</item>
 /// <item>Retries events the ledger refused, in case their cause is gone (e.g. the merchant is registered now).</item>
 /// <item>Checks every balance against its postings, and compares the ledger's cash with the platform's Stripe balance.</item>
 /// </list>
@@ -62,7 +62,7 @@ public sealed class StripeReconciler(
             await StepAsync($"Replay of {account}", () => ReplayEventsAsync(account, report, cancellationToken), report, cancellationToken);
         }
 
-        await StepAsync("Requeuing given-up instructions", () => RequeueGivenUpInstructionsAsync(report, cancellationToken), report, cancellationToken);
+        await StepAsync("Requeuing instructions", () => RequeueInstructionsAsync(report, cancellationToken), report, cancellationToken);
         await StepAsync("Resolving stuck payouts", () => ResolveStuckPayoutsAsync(merchants, report, cancellationToken), report, cancellationToken);
         await StepAsync("Retrying refused events", () => RetryIssuesAsync(report, cancellationToken), report, cancellationToken);
         await StepAsync("Checking balances", () => CheckBalancesAsync(report, cancellationToken), report, cancellationToken);
@@ -137,7 +137,7 @@ public sealed class StripeReconciler(
             report.Actions.Add($"ran {read} event(s) of {name} through the handlers again");
     }
 
-    private async Task RequeueGivenUpInstructionsAsync(ReconciliationReport report, CancellationToken cancellationToken)
+    private async Task RequeueInstructionsAsync(ReconciliationReport report, CancellationToken cancellationToken)
     {
         var givenUp = await db.OutboxInstructions.Where(o => o.Status == OutboxStatus.GaveUp).ToListAsync(cancellationToken);
         foreach (var instruction in givenUp)
@@ -148,12 +148,21 @@ public sealed class StripeReconciler(
 
         // A refused Return is a payout that came back and is still on the merchant's Stripe balance. No
         // other step sees it: the cash agrees, and a payout confirmed as paid before is not in transit.
-        var refusedReturns = await db.OutboxInstructions
-            .Where(o => o.Status == OutboxStatus.Failed && o.Kind == PayoutInstructionKind.Return)
+        // A refused Send is over once its payout is failed; one still in transit is not paid, not
+        // returned, and holds up the merchant's money.
+        var inTransit = (await InScope((s, ct) => s.GetPayoutsInTransitAsync(DateTimeOffset.MaxValue, ct), cancellationToken))
+            .Select(p => p.ExternalId.Value).ToList();
+        var refused = await db.OutboxInstructions
+            .Where(o => o.Status == OutboxStatus.Failed && (o.Kind == PayoutInstructionKind.Return || inTransit.Contains(o.PayoutId)))
             .ToListAsync(cancellationToken);
-        foreach (var instruction in refusedReturns)
+        foreach (var instruction in refused)
         {
-            report.Differences.Add($"Payout {instruction.PayoutId} came back, but taking its {instruction.Amount:0.00} back from {instruction.MerchantId} was refused: {instruction.LastError} It is tried again.");
+            if (instruction.Kind == PayoutInstructionKind.Return)
+                report.Differences.Add($"Payout {instruction.PayoutId} came back, but taking its {instruction.Amount:0.00} back from {instruction.MerchantId} was refused: {instruction.LastError} It is tried again.");
+            else if ((await InScope((s, ct) => s.GetPayoutAsync(instruction.PayoutId, ct), cancellationToken)).Status == PayoutStatus.InTransit)
+                report.Differences.Add($"Payout {instruction.PayoutId} of {instruction.Amount:0.00} to {instruction.MerchantId} was not paid out, and is still in transit: {instruction.LastError} It is tried again.");
+            else
+                continue; // the runner failed the payout, and finished with it, since the first look
             instruction.Requeue(clock.GetUtcNow());
         }
         await db.SaveChangesAsync(cancellationToken);
@@ -182,15 +191,9 @@ public sealed class StripeReconciler(
         var send = await db.OutboxInstructions.AsNoTracking()
             .SingleOrDefaultAsync(o => o.Kind == PayoutInstructionKind.Send && o.PayoutId == payoutId, cancellationToken);
 
-        if (await stripe.FindTransferAsync(payoutId, cancellationToken) is null)
+        if (await stripe.FindTransferAsync(payoutId, cancellationToken) is not { } transfer)
         {
-            if (send?.Status == OutboxStatus.Failed)
-            {
-                await InScope((s, ct) => s.FailPayoutAsync(payoutId, ct), cancellationToken);
-                report.Actions.Add($"failed payout {payoutId}: Stripe refused its transfer");
-            }
-            else
-                report.Differences.Add($"Payout {payoutId} is in transit since {payout.CreatedAt:u} but no transfer was made (outbox: {send?.Status.ToString() ?? "none"}).");
+            report.Differences.Add($"Payout {payoutId} is in transit since {payout.CreatedAt:u} but no transfer was made (outbox: {send?.Status.ToString() ?? "none"}).");
             return;
         }
 
@@ -203,6 +206,10 @@ public sealed class StripeReconciler(
             case "failed" or "canceled":
                 await InScope((s, ct) => s.ReportPayoutFailedAsync(payoutId, ct), cancellationToken);
                 report.Actions.Add($"returning payout {payoutId}: Stripe's payout failed");
+                break;
+            case null when transfer.IsReversed:
+                await InScope((s, ct) => s.FailPayoutAsync(payoutId, ct), cancellationToken);
+                report.Actions.Add($"failed payout {payoutId}: its transfer was taken back, and no payout was made from it");
                 break;
             case null:
                 report.Differences.Add($"Payout {payoutId} was transferred to {account} but not paid out from it.");
@@ -224,7 +231,11 @@ public sealed class StripeReconciler(
                 var processor = scope.ServiceProvider.GetRequiredService<StripeEventProcessor>();
                 var outcome = await processor.ProcessAsync(EventUtility.ParseEvent(issue.Payload, throwOnApiVersionMismatch: false), issue.Payload, cancellationToken);
                 if (outcome == EventOutcome.Refused)
-                    report.Differences.Add($"Event {issue.EventId} ({issue.Type}) is still refused: {issue.Reason}");
+                {
+                    // Read again: it may be refused for another reason than the last time.
+                    var reason = await db.StripeEventIssues.Where(i => i.Id == issue.Id).Select(i => i.Reason).SingleAsync(cancellationToken);
+                    report.Differences.Add($"Event {issue.EventId} ({issue.Type}) is still refused: {reason}");
+                }
                 else
                     report.Actions.Add($"posted event {issue.EventId} ({issue.Type}), refused before");
             }

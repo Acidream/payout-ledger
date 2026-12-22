@@ -162,7 +162,7 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
                 continue;
             try
             {
-                if (await CreatePayoutAsync($"po_{merchant.Id}_{day:yyyyMMdd}", merchant.ExternalId.Value, cancellationToken) is { } payout)
+                if (await CreatePayoutAsync(Payout.DailyId(merchant, day).Value, merchant.ExternalId.Value, cancellationToken) is { } payout)
                     payouts.Add(payout);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -245,6 +245,34 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
                 return null;
             }, cancellationToken);
 
+    // Corrections
+
+    /// <summary>
+    /// Posts a correction by hand: <paramref name="amount"/> from the credited account to the debited
+    /// one. An account is one of <see cref="Accounts.Platform"/> by its code, e.g. platform:cash, or a
+    /// merchant's as their id and "pending" or "available", e.g. acct_123:available.
+    /// </summary>
+    /// <param name="adjustmentId">Chosen by the person: the same one again posts nothing more.</param>
+    public Task<Adjustment> RecordAdjustmentAsync(
+        string adjustmentId, string debitAccount, string creditAccount, decimal amount, string reason,
+        CancellationToken cancellationToken = default) =>
+        store.InTransactionAsync(async ct =>
+        {
+            var id = new ExternalId(adjustmentId);
+            var adjustment = Adjustment.Record(id,
+                await RequireAccountAsync(debitAccount, ct), await RequireAccountAsync(creditAccount, ct), amount, reason, clock.GetUtcNow());
+            if (await store.FindAdjustmentAsync(id, ct) is { } existing)
+            {
+                if (!existing.IsSameAs(adjustment))
+                    throw new DomainException($"Adjustment {adjustmentId} was already posted with other data.");
+                return existing;
+            }
+
+            store.Add(adjustment);
+            await PostAsync(adjustment.Entry(), ct);
+            return adjustment;
+        }, cancellationToken);
+
     // Reads
 
     public Task<Merchant> GetMerchantAsync(string merchantId, CancellationToken cancellationToken = default) =>
@@ -323,6 +351,19 @@ public sealed class PaymentsService(IPaymentsStore store, IPayoutInstructions ou
                 mismatches.Add(found);
         }
         return mismatches;
+    }
+
+    /// <summary>The account a person named (see <see cref="RecordAdjustmentAsync"/>).</summary>
+    private async Task<Account> RequireAccountAsync(string name, CancellationToken ct)
+    {
+        if (Accounts.Platform.FirstOrDefault(a => a.Code == name) is { } account)
+            return account;
+
+        if (name.Split(':') is not [var merchantId, ("pending" or "available") and var kind])
+            throw new DomainException(
+                $"There is no account {name}: use one of {string.Join(", ", Accounts.Platform)}, or <merchant>:pending or <merchant>:available.");
+        var merchant = await RequireAsync(store.FindMerchantAsync, merchantId, ct);
+        return kind == "pending" ? Accounts.MerchantPending(merchant.Id) : Accounts.MerchantAvailable(merchant.Id);
     }
 
     private async Task<decimal> ReadOwedToMerchantAsync(Account account, CancellationToken cancellationToken) =>

@@ -131,6 +131,18 @@ public class PaymentsTests
     }
 
     [Fact]
+    public void Daily_payout_id_names_the_merchant_by_their_outside_id_and_fits_any()
+    {
+        var day = new DateOnly(2026, 12, 22);
+        ExternalId DailyId(string merchant) => Payout.DailyId(Merchant.Register(Id(merchant), payoutsEnabled: true), day);
+
+        Assert.Equal("po_acct_1_20261222", DailyId("acct_1").Value); // not Merchant.Id, which a new database counts from 1 again
+        var longest = new string('x', ExternalId.MaxLength - 1);
+        Assert.EndsWith("_20261222", DailyId(longest + "a").Value);
+        Assert.NotEqual(DailyId(longest + "a"), DailyId(longest + "b"));
+    }
+
+    [Fact]
     public void Payout_cannot_be_paid_after_it_failed()
     {
         var payout = CreatePayout(50m)!;

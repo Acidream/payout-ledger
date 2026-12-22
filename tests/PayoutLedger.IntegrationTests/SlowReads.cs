@@ -40,6 +40,8 @@ internal sealed class SlowReads(IPaymentsStore inner, TimeSpan pause) : IPayment
         Slow(inner.FindPayoutAsync(id, cancellationToken), cancellationToken);
     public Task<Chargeback?> FindChargebackAsync(ExternalId id, CancellationToken cancellationToken) =>
         Slow(inner.FindChargebackAsync(id, cancellationToken), cancellationToken);
+    public Task<Adjustment?> FindAdjustmentAsync(ExternalId id, CancellationToken cancellationToken) =>
+        Slow(inner.FindAdjustmentAsync(id, cancellationToken), cancellationToken);
     public Task<Payment?> FindPaymentByIdAsync(long id, CancellationToken cancellationToken) =>
         Slow(inner.FindPaymentByIdAsync(id, cancellationToken), cancellationToken);
 
@@ -57,6 +59,7 @@ internal sealed class SlowReads(IPaymentsStore inner, TimeSpan pause) : IPayment
     public void Add(Payment payment) => inner.Add(payment);
     public void Add(Payout payout) => inner.Add(payout);
     public void Add(Chargeback chargeback) => inner.Add(chargeback);
+    public void Add(Adjustment adjustment) => inner.Add(adjustment);
     public void Add(JournalEntry entry) => inner.Add(entry);
     public Task<IReadOnlyList<JournalEntry>> ListEntriesAsync(CancellationToken cancellationToken) => inner.ListEntriesAsync(cancellationToken);
     public Task<IReadOnlyDictionary<Account, decimal>> SumPostingsAsync(CancellationToken cancellationToken) => inner.SumPostingsAsync(cancellationToken);

@@ -52,7 +52,7 @@ internal sealed class StripeGateway(StripeClient client) : IStripeGateway
         var transfers = await client.V1.Transfers.ListAsync(
             new TransferListOptions { TransferGroup = payoutId, Limit = 1 }, cancellationToken: cancellationToken);
         return transfers.Data.FirstOrDefault() is { } transfer
-            ? new TransferFacts(transfer.Id, transfer.Amount, transfer.AmountReversed)
+            ? new TransferFacts(transfer.Id, transfer.DestinationId, transfer.Amount, transfer.AmountReversed)
             : null;
     });
 
@@ -86,18 +86,18 @@ internal sealed class StripeGateway(StripeClient client) : IStripeGateway
             },
             new RequestOptions { IdempotencyKey = $"{payoutId}:transfer" }, cancellationToken));
 
-    public Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, CancellationToken cancellationToken) => Call(() =>
+    public Task CreateConnectedPayoutAsync(string payoutId, string account, long amount, string currency, string requestKey, CancellationToken cancellationToken) => Call(() =>
         client.V1.Payouts.CreateAsync(
             new PayoutCreateOptions { Amount = amount, Currency = currency, Metadata = new() { [LedgerPayoutKey] = payoutId } },
-            new RequestOptions { StripeAccount = account, IdempotencyKey = $"{payoutId}:payout" }, cancellationToken));
+            new RequestOptions { StripeAccount = account, IdempotencyKey = $"{requestKey}:payout" }, cancellationToken));
 
-    public Task ReverseTransferAsync(string payoutId, CancellationToken cancellationToken) => Call(async () =>
+    public Task ReverseTransferAsync(string payoutId, string requestKey, CancellationToken cancellationToken) => Call(async () =>
     {
-        if (await FindTransferAsync(payoutId, cancellationToken) is not { } transfer || transfer.Amount == transfer.AmountReversed)
+        if (await FindTransferAsync(payoutId, cancellationToken) is not { IsReversed: false } transfer)
             return 0;
         await client.V1.Transfers.Reversals.CreateAsync(transfer.Id,
             new TransferReversalCreateOptions { Amount = transfer.Amount - transfer.AmountReversed },
-            new RequestOptions { IdempotencyKey = $"{payoutId}:reversal" }, cancellationToken);
+            new RequestOptions { IdempotencyKey = $"{requestKey}:reversal" }, cancellationToken);
         return 0;
     });
 
@@ -182,13 +182,20 @@ internal sealed class StripeGateway(StripeClient client) : IStripeGateway
         {
             return await call();
         }
-        catch (StripeException ex) when (IsFinal(ex.HttpStatusCode))
+        catch (StripeException ex) when (IsFinal(ex))
         {
             throw new StripeRefusedException(ex.StripeError?.Message ?? ex.Message, ex);
         }
     }
 
-    // 409 (an idempotent request still running) and 429 (rate limit) pass with time; 5xx may too.
-    private static bool IsFinal(HttpStatusCode status) =>
-        (int)status is >= 400 and < 500 && status is not HttpStatusCode.Conflict and not HttpStatusCode.TooManyRequests;
+    private static bool IsFinal(StripeException ex) => ex.HttpStatusCode switch
+    {
+        // An idempotent request still running, the rate limit, a failure outside Stripe: they pass with time.
+        HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests or HttpStatusCode.FailedDependency => false,
+        // The key is wrong or expired, or lacks a permission. That says nothing about what was asked, and
+        // is put right in the settings. Except that the platform may no longer act for this account.
+        HttpStatusCode.Unauthorized => false,
+        HttpStatusCode.Forbidden => ex.StripeError?.Code == "account_invalid",
+        var status => (int)status is >= 400 and < 500, // 5xx may pass too
+    };
 }
